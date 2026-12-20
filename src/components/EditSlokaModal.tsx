@@ -11,6 +11,7 @@ interface EditSlokaModalProps {
   open: boolean;
   sloka: SlokaEntry | null;
   customCategories: string[];
+  availableCategories?: string[];
   onClose: () => void;
   onAddCustomCategory: (cat: string) => void;
   onSave: (
@@ -33,6 +34,7 @@ export function EditSlokaModal({
   open,
   sloka,
   customCategories,
+  availableCategories,
   onClose,
   onAddCustomCategory,
   onSave,
@@ -51,7 +53,14 @@ export function EditSlokaModal({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const allCategories = [...DEFAULT_CATEGORIES, ...customCategories];
+  const baseCategories =
+    availableCategories && availableCategories.length > 0
+      ? availableCategories
+      : [...DEFAULT_CATEGORIES, ...customCategories];
+  const allCategories =
+    sloka && !baseCategories.includes(sloka.category)
+      ? [sloka.category, ...baseCategories]
+      : baseCategories;
 
   useEffect(() => {
     if (!open || !sloka) return;

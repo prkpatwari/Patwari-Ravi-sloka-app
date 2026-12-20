@@ -2,13 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Download,
+  Film,
   FolderPlus,
+  Layers,
+  Link2,
+  Mic,
   Play,
   RotateCcw,
   Scissors,
   Square,
   Upload,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -33,14 +38,29 @@ import {
   MAX_AUDIO_FILE_BYTES,
 } from '../utils/audioUtils';
 import { getAudioBlob } from '../services/storageDb';
+import {
+  buildExtractedAudioFileName,
+  isSupportedVideoFile,
+  parseYouTubeUrl,
+  sanitizeVideoTitle,
+  type ParsedYouTubeUrl,
+} from '../utils/youtubeUtils';
 
 interface AudioLabViewProps {
   slokas: SlokaEntry[];
   customCategories: string[];
+  availableCategories?: string[];
+  preloadSlokaId?: string | null;
+  onPreloadConsumed?: () => void;
   onSaveTrimmedToLibrary: (input: {
     file: File;
     title: string;
     category: SlokaCategory;
+  }) => Promise<void>;
+  onSaveTrimmedToAllCategories?: (input: {
+    file: File;
+    title: string;
+    source?: string;
   }) => Promise<void>;
   onToast: (message: string, tone?: ToastNotice['tone']) => void;
 }
@@ -56,7 +76,11 @@ function makeTrimmedTitle(base: string): string {
 export function AudioLabView({
   slokas,
   customCategories,
+  availableCategories,
+  preloadSlokaId = null,
+  onPreloadConsumed,
   onSaveTrimmedToLibrary,
+  onSaveTrimmedToAllCategories,
   onToast,
 }: AudioLabViewProps) {
   const [sourceName, setSourceName] = useState<string>('');
@@ -86,7 +110,23 @@ export function AudioLabView({
   // Output naming for library save
   const [outputTitle, setOutputTitle] = useState('');
   const [outputCategory, setOutputCategory] = useState<SlokaCategory>('Daily Chants');
+  const [saveToAllCategories, setSaveToAllCategories] = useState(false);
+  const [sourceTag, setSourceTag] = useState<string>('');
   const [processing, setProcessing] = useState(false);
+
+  // YouTube / Video Audio Extractor state
+  const [youtubeUrlInput, setYoutubeUrlInput] = useState('');
+  const [youtubeError, setYoutubeError] = useState<string | null>(null);
+  const [loadedVideo, setLoadedVideo] = useState<
+    (Required<Pick<ParsedYouTubeUrl, 'videoId' | 'canonicalUrl' | 'embedUrl'>> & { title: string }) | null
+  >(null);
+  const [fetchingVideoMeta, setFetchingVideoMeta] = useState(false);
+  const [isRecordingTab, setIsRecordingTab] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const captureStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
 
   // Preview playback
   const [isPreviewing, setIsPreviewing] = useState(false);
@@ -100,8 +140,11 @@ export function AudioLabView({
   const activeHandleRef = useRef<'start' | 'end' | null>(null);
 
   const allCategories = useMemo(
-    () => [...DEFAULT_CATEGORIES, ...customCategories],
-    [customCategories]
+    () =>
+      availableCategories && availableCategories.length > 0
+        ? availableCategories
+        : [...DEFAULT_CATEGORIES, ...customCategories],
+    [availableCategories, customCategories]
   );
 
   const totalDuration = audioBuffer?.duration ?? 0;
@@ -124,14 +167,33 @@ export function AudioLabView({
     setPlayheadSec(null);
   }, []);
 
+  const cleanupCaptureResources = useCallback(() => {
+    if (recordingTimerRef.current) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (captureStreamRef.current) {
+      captureStreamRef.current.getTracks().forEach((t) => t.stop());
+      captureStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setIsRecordingTab(false);
+  }, []);
+
   useEffect(() => {
     return () => {
       stopPreview();
+      cleanupCaptureResources();
       if (previewCtxRef.current) {
         void previewCtxRef.current.close().catch(() => {});
       }
     };
-  }, [stopPreview]);
+  }, [cleanupCaptureResources, stopPreview]);
+
+  const canCaptureTabAudio =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function') &&
+    typeof MediaRecorder !== 'undefined';
 
   const applyRange = useCallback((nextStart: number, nextEnd: number) => {
     setStartSec(nextStart);
@@ -189,8 +251,11 @@ export function AudioLabView({
 
   const handleFileUpload = (file: File | undefined) => {
     if (!file) return;
-    if (!isSupportedAudioFile(file)) {
-      onToast(`Unsupported format "${file.name}". Try MP3, WAV, M4A, OGG, or FLAC.`, 'error');
+    if (!isSupportedAudioFile(file) && !isSupportedVideoFile(file)) {
+      onToast(
+        `Unsupported format "${file.name}". Try MP3, WAV, M4A, OGG, FLAC, MP4, WebM, or MOV.`,
+        'error'
+      );
       return;
     }
     if (file.size > MAX_AUDIO_FILE_BYTES) {
@@ -198,23 +263,178 @@ export function AudioLabView({
       return;
     }
     setSelectedLibraryId('');
+    setSourceTag(isSupportedVideoFile(file) ? 'Extracted from video file' : '');
     void decodeAndLoadBlob(file, file.name);
   };
 
-  const handleLoadFromLibrary = async (slokaId: string) => {
-    setSelectedLibraryId(slokaId);
-    if (!slokaId) return;
-    const entry = slokas.find((s) => s.id === slokaId);
-    if (!entry?.audioId) return;
-    const rec = await getAudioBlob(entry.audioId);
-    if (!rec) {
-      onToast('Audio file could not be loaded from storage.', 'error');
+  const handleLoadYouTubeVideo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseYouTubeUrl(youtubeUrlInput);
+    if (!parsed.valid || !parsed.videoId || !parsed.canonicalUrl || !parsed.embedUrl) {
+      setYoutubeError(parsed.error ?? 'Enter a valid YouTube URL.');
+      setLoadedVideo(null);
       return;
     }
-    await decodeAndLoadBlob(rec.blob, rec.originalName || `${entry.title}.wav`);
-    setOutputTitle(makeTrimmedTitle(entry.title));
-    setOutputCategory(entry.category);
+
+    setYoutubeError(null);
+    const defaultTitle = 'YouTube Sloka Audio';
+    setLoadedVideo({
+      videoId: parsed.videoId,
+      canonicalUrl: parsed.canonicalUrl,
+      embedUrl: parsed.embedUrl,
+      title: defaultTitle,
+    });
+    setOutputTitle(defaultTitle);
+    setSourceTag('Extracted from YouTube video');
+    setFetchingVideoMeta(true);
+
+    try {
+      const resp = await fetch(
+        `https://noembed.com/embed?url=${encodeURIComponent(parsed.canonicalUrl)}`
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as { title?: unknown };
+        if (typeof data.title === 'string' && data.title.trim()) {
+          const clean = sanitizeVideoTitle(data.title);
+          setLoadedVideo((prev) =>
+            prev && prev.videoId === parsed.videoId ? { ...prev, title: clean } : prev
+          );
+          setOutputTitle(clean);
+        }
+      }
+    } catch {
+      // Gracefully keep editable default title when offline or blocked
+    } finally {
+      setFetchingVideoMeta(false);
+    }
   };
+
+  const handleStopTabRecording = useCallback(() => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    } else {
+      cleanupCaptureResources();
+    }
+  }, [cleanupCaptureResources]);
+
+  const handleStartTabAudioCapture = async () => {
+    if (!canCaptureTabAudio) {
+      onToast(
+        'Tab audio recording is not supported on this device. Use Extract from Video File instead.',
+        'warning'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true,
+      });
+
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        stream.getTracks().forEach((t) => t.stop());
+        onToast(
+          'No audio track was shared. Re-try and check "Share tab audio" in the picker.',
+          'warning'
+        );
+        return;
+      }
+
+      // Keep only the audio track for lightweight recording while retaining video track cleanup
+      captureStreamRef.current = stream;
+      const audioOnlyStream = new MediaStream(audioTracks);
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : '';
+
+      const recorder = mimeType
+        ? new MediaRecorder(audioOnlyStream, { mimeType })
+        : new MediaRecorder(audioOnlyStream);
+
+      recordedChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        const finalMime = recorder.mimeType || 'audio/webm';
+        cleanupCaptureResources();
+
+        if (chunks.length === 0) {
+          onToast('No audio was captured. Make sure the tab is playing sound.', 'warning');
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: finalMime });
+        const title = sanitizeVideoTitle(
+          loadedVideo?.title || outputTitle || 'YouTube Sloka Audio'
+        );
+        const fileName = buildExtractedAudioFileName(title).replace(/\.wav$/i, '.webm');
+        setSourceTag('Captured from YouTube tab');
+        setSaveToAllCategories(true);
+        void decodeAndLoadBlob(blob, fileName).then(() => {
+          setOutputTitle(title);
+          onToast(`Captured audio for "${title}" — trim or save to all categories`, 'success');
+        });
+      };
+
+      // Automatically stop recording when the user stops sharing the tab
+      stream.getTracks().forEach((track) => {
+        track.addEventListener('ended', () => {
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            mediaRecorderRef.current.stop();
+          }
+        });
+      });
+
+      recorder.start(500);
+      setRecordingSec(0);
+      setIsRecordingTab(true);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSec((s) => s + 1);
+      }, 1000);
+      onToast('Recording tab audio — play the YouTube video, then click Stop & Extract.', 'info');
+    } catch {
+      cleanupCaptureResources();
+      onToast('Audio capture was cancelled or blocked by the browser.', 'info');
+    }
+  };
+
+  const handleLoadFromLibrary = useCallback(
+    async (slokaId: string) => {
+      setSelectedLibraryId(slokaId);
+      if (!slokaId) return;
+      const entry = slokas.find((s) => s.id === slokaId);
+      if (!entry?.audioId) {
+        onToast('Restore this track from Google Drive before opening it in Audio Lab.', 'warning');
+        return;
+      }
+      const rec = await getAudioBlob(entry.audioId);
+      if (!rec) {
+        onToast('Audio file could not be loaded from storage.', 'error');
+        return;
+      }
+      await decodeAndLoadBlob(rec.blob, rec.originalName || `${entry.title}.wav`);
+      setOutputTitle(makeTrimmedTitle(entry.title));
+      setOutputCategory(entry.category);
+    },
+    [decodeAndLoadBlob, onToast, slokas]
+  );
+
+  useEffect(() => {
+    if (!preloadSlokaId) return;
+    void handleLoadFromLibrary(preloadSlokaId);
+    onPreloadConsumed?.();
+  }, [preloadSlokaId, handleLoadFromLibrary, onPreloadConsumed]);
 
   const updateHandleFromClientX = useCallback(
     (clientX: number, handle: 'start' | 'end') => {
@@ -407,7 +627,15 @@ export function AudioLabView({
       const rendered = renderWavBlob();
       if (!rendered) return;
       const file = new File([rendered.blob], rendered.fileName, { type: 'audio/wav' });
-      await onSaveTrimmedToLibrary({ file, title, category: outputCategory });
+      if (saveToAllCategories && onSaveTrimmedToAllCategories) {
+        await onSaveTrimmedToAllCategories({
+          file,
+          title,
+          source: sourceTag || 'Extracted in Audio Lab',
+        });
+      } else {
+        await onSaveTrimmedToLibrary({ file, title, category: outputCategory });
+      }
     } finally {
       setProcessing(false);
     }
@@ -456,7 +684,7 @@ export function AudioLabView({
             <input
               id="lab-file-upload-input"
               type="file"
-              accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.opus"
+              accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.opus,.mp4,.mov,.mkv,.m4v,.3gp"
               onChange={(e) => {
                 handleFileUpload(e.target.files?.[0]);
                 e.target.value = '';
@@ -468,10 +696,192 @@ export function AudioLabView({
               className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-saffron px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-saffron-hover"
             >
               <Upload className="h-4 w-4" aria-hidden="true" />
-              Upload Audio File
+              Upload Audio / Video
             </label>
           </div>
         </div>
+      </section>
+
+      {/* YouTube & Video Audio Extractor Card */}
+      <section
+        aria-labelledby="youtube-extractor-heading"
+        className="rounded-2xl border border-line bg-surface p-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2
+              id="youtube-extractor-heading"
+              className="font-display flex items-center gap-2 text-lg font-semibold text-ink"
+            >
+              <Link2 className="h-4 w-4 text-saffron" aria-hidden="true" />
+              Extract Audio from YouTube / Video
+            </h2>
+            <p className="mt-0.5 text-xs text-muted">
+              Paste a YouTube link to preview and capture its audio, or pick a saved video file to extract its audio track directly on your device.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleLoadYouTubeVideo(e)} className="mt-4 flex flex-col gap-2 sm:flex-row">
+          <label htmlFor="lab-youtube-url-input" className="sr-only">
+            YouTube Video URL
+          </label>
+          <input
+            id="lab-youtube-url-input"
+            type="url"
+            value={youtubeUrlInput}
+            onChange={(e) => {
+              setYoutubeUrlInput(e.target.value);
+              setYoutubeError(null);
+            }}
+            placeholder="Paste YouTube URL (e.g., https://youtu.be/... or https://www.youtube.com/watch?v=...)"
+            className="min-w-0 flex-1 rounded-lg border border-line bg-subtle px-3 py-2 text-sm text-ink placeholder:text-muted focus:bg-surface"
+          />
+          <button
+            type="submit"
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-saffron px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-saffron-hover"
+          >
+            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Load Video
+          </button>
+          {loadedVideo && (
+            <button
+              type="button"
+              onClick={() => {
+                setLoadedVideo(null);
+                setYoutubeUrlInput('');
+                setYoutubeError(null);
+              }}
+              aria-label="Clear loaded YouTube video"
+              className="inline-flex shrink-0 items-center justify-center rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-muted hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </form>
+
+        {youtubeError && (
+          <p role="alert" className="mt-2 text-xs font-medium text-red-700 dark:text-red-400">
+            {youtubeError}
+          </p>
+        )}
+
+        {loadedVideo && (
+          <div className="mt-4 grid grid-cols-1 gap-4 rounded-xl border border-line bg-subtle p-3.5 lg:grid-cols-12">
+            <div className="aspect-video w-full overflow-hidden rounded-lg bg-black lg:col-span-5">
+              <iframe
+                src={loadedVideo.embedUrl}
+                title={loadedVideo.title}
+                sandbox="allow-scripts allow-same-origin allow-presentation"
+                allow="autoplay; encrypted-media; picture-in-picture"
+                allowFullScreen
+                className="h-full w-full border-0"
+              />
+            </div>
+
+            <div className="flex flex-col justify-between gap-3 lg:col-span-7">
+              <div>
+                <label htmlFor="lab-yt-title-input" className="block text-xs font-medium text-muted">
+                  {fetchingVideoMeta ? 'Fetching video title...' : 'Title for extracted audio'}
+                </label>
+                <input
+                  id="lab-yt-title-input"
+                  type="text"
+                  value={loadedVideo.title}
+                  onChange={(e) => {
+                    const nextTitle = e.target.value;
+                    setLoadedVideo((prev) => (prev ? { ...prev, title: nextTitle } : prev));
+                    setOutputTitle(nextTitle);
+                  }}
+                  className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm font-medium text-ink"
+                />
+                <p className="mt-2 text-xs leading-relaxed text-muted">
+                  Because this player runs privately on your device and inside the Android APK, browsers cannot download YouTube streams directly. Record the playing tab audio below (desktop), or choose a saved video file to extract its audio track.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {isRecordingTab ? (
+                  <button
+                    type="button"
+                    onClick={handleStopTabRecording}
+                    className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-red-800"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                    Stop & Extract ({formatPreciseTime(recordingSec).slice(0, -3)})
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canCaptureTabAudio}
+                    onClick={() => void handleStartTabAudioCapture()}
+                    title={
+                      canCaptureTabAudio
+                        ? 'Choose the YouTube browser tab and enable "Share tab audio"'
+                        : 'Tab audio capture is supported on desktop browsers'
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-saffron px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-saffron-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                    Record Tab Audio
+                  </button>
+                )}
+
+                <label
+                  htmlFor="lab-video-extract-input"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:bg-canvas"
+                >
+                  <Film className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                  Extract from Video File
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <input
+          id="lab-video-extract-input"
+          type="file"
+          accept="video/*,.mp4,.mov,.webm,.mkv,.m4v,.3gp,.ogv"
+          onChange={(e) => {
+            handleFileUpload(e.target.files?.[0]);
+            e.target.value = '';
+          }}
+          className="sr-only"
+        />
+
+        {!loadedVideo && (
+          <div className="mt-3 flex flex-wrap items-center gap-2.5">
+            {isRecordingTab ? (
+              <button
+                type="button"
+                onClick={handleStopTabRecording}
+                className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-800"
+              >
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                Stop & Extract ({formatPreciseTime(recordingSec).slice(0, -3)})
+              </button>
+            ) : (
+              canCaptureTabAudio && (
+                <button
+                  type="button"
+                  onClick={() => void handleStartTabAudioCapture()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-subtle px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-saffron-soft hover:text-saffron"
+                >
+                  <Mic className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                  Record Playing Tab Audio
+                </button>
+              )
+            )}
+            <label
+              htmlFor="lab-video-extract-input"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-subtle px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-saffron-soft hover:text-saffron"
+            >
+              <Film className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+              Extract Audio from Video File
+            </label>
+          </div>
+        )}
       </section>
 
       {/* Empty Dropzone vs Active Trimmer Workspace */}
@@ -498,9 +908,9 @@ export function AudioLabView({
             {loadingSource ? 'Decoding audio waveform...' : 'Load a track to begin editing'}
           </h2>
           <p className="mx-auto mt-1.5 max-w-md text-sm text-muted">
-            Drop an MP3, WAV, M4A, AAC, OGG, FLAC, WebM, or Opus file here, click{' '}
+            Drop an audio or video file (MP3, WAV, M4A, MP4, WebM, MOV, FLAC) here, click{' '}
             <label htmlFor="lab-file-upload-input" className="cursor-pointer font-semibold text-saffron underline underline-offset-2">
-              Upload Audio File
+              Upload Audio / Video
             </label>
             , or pick a saved sloka from your Library above.
           </p>
@@ -983,19 +1393,47 @@ export function AudioLabView({
                   </label>
                   <select
                     id="lab-output-cat"
+                    disabled={saveToAllCategories}
                     value={outputCategory}
                     onChange={(e) => setOutputCategory(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-line bg-subtle px-3 py-2 text-sm text-ink"
+                    className="mt-1 w-full rounded-lg border border-line bg-subtle px-3 py-2 text-sm text-ink disabled:opacity-55"
                   >
-                    {allCategories.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
+                    {saveToAllCategories ? (
+                      <option value={outputCategory}>
+                        All {allCategories.length} categories (shared file)
                       </option>
-                    ))}
+                    ) : (
+                      allCategories.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 
-                <div className="flex flex-col gap-2 pt-2 sm:flex-row">
+                {onSaveTrimmedToAllCategories && (
+                  <label
+                    htmlFor="lab-save-all-categories"
+                    className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                      saveToAllCategories
+                        ? 'border-[var(--accent-saffron)] bg-saffron-soft text-ink'
+                        : 'border-line bg-subtle text-muted hover:text-ink'
+                    }`}
+                  >
+                    <input
+                      id="lab-save-all-categories"
+                      type="checkbox"
+                      checked={saveToAllCategories}
+                      onChange={(e) => setSaveToAllCategories(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--accent-saffron)]"
+                    />
+                    <Layers className="h-3.5 w-3.5 shrink-0 text-saffron" aria-hidden="true" />
+                    <span>Save to all categories (shares 1 audio file)</span>
+                  </label>
+                )}
+
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
                   <button
                     type="button"
                     disabled={processing}
@@ -1012,7 +1450,7 @@ export function AudioLabView({
                     className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg border border-line bg-surface px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-50"
                   >
                     <FolderPlus className="h-4 w-4" aria-hidden="true" />
-                    Save to Library
+                    {saveToAllCategories ? 'Save to All Categories' : 'Save to Library'}
                   </button>
                 </div>
               </div>

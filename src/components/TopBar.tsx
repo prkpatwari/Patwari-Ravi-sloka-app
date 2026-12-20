@@ -1,4 +1,4 @@
-import { Image as ImageIcon, Moon, Search, Sun, Upload } from 'lucide-react';
+import { Cloud, Image as ImageIcon, Moon, Power, Search, Sparkles, Sun, Upload } from 'lucide-react';
 import type { StorageUsageInfo } from '../types/sloka';
 import { formatFileSize } from '../utils/audioUtils';
 
@@ -8,9 +8,14 @@ interface TopBarProps {
   storageInfo: StorageUsageInfo;
   darkMode: boolean;
   hasActiveWallpaper: boolean;
+  hasDriveBackups?: boolean;
+  hasActiveCelebration?: boolean;
   onToggleDarkMode: () => void;
+  onOpenCelebrations: () => void;
+  onOpenDrive: () => void;
   onOpenWallpapers: () => void;
   onOpenUpload: () => void;
+  onExitApp: () => void;
   onGoHome: () => void;
 }
 
@@ -20,9 +25,14 @@ export function TopBar({
   storageInfo,
   darkMode,
   hasActiveWallpaper,
+  hasDriveBackups = false,
+  hasActiveCelebration = false,
   onToggleDarkMode,
+  onOpenCelebrations,
+  onOpenDrive,
   onOpenWallpapers,
   onOpenUpload,
+  onExitApp,
   onGoHome,
 }: TopBarProps) {
   const displayBytes = storageInfo.blobBytes;
@@ -73,8 +83,8 @@ export function TopBar({
           />
         </div>
 
-        {/* Right Controls: Storage Used + Night Chanting Toggle + Upload CTA */}
-        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+        {/* Right Controls: Storage Used + Celebrations + Drive + Wallpapers + Theme + Upload + Exit */}
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <span
             title={
               storageInfo.estimateUsageBytes !== null && storageInfo.estimateQuotaBytes !== null
@@ -92,10 +102,39 @@ export function TopBar({
 
           <button
             type="button"
+            onClick={onOpenCelebrations}
+            aria-label="Divine celebration animations"
+            title="Divine celebrations (Easter eggs)"
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors sm:h-9 sm:w-9 ${
+              hasActiveCelebration
+                ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                : 'border-line bg-surface text-saffron hover:bg-saffron-soft'
+            }`}
+          >
+            <Sparkles className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenDrive}
+            aria-label="Google Drive backup and restore"
+            title="Google Drive backup & restore"
+            className={`inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-1.5 transition-colors sm:h-9 sm:px-2 ${
+              hasDriveBackups
+                ? 'border-emerald-600/50 bg-emerald-50 text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'border-line bg-surface text-ink hover:bg-subtle'
+            }`}
+          >
+            <Cloud className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="hidden text-xs font-medium lg:inline">Drive</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenWallpapers}
             aria-label="Manage tab wallpapers"
             title="Tab wallpapers"
-            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors sm:h-9 sm:w-9 ${
               hasActiveWallpaper
                 ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
                 : 'border-line bg-surface text-ink hover:bg-subtle'
@@ -109,7 +148,7 @@ export function TopBar({
             onClick={onToggleDarkMode}
             aria-label={darkMode ? 'Switch to Light mode' : 'Switch to Night Chanting dark mode'}
             title={darkMode ? 'Light mode' : 'Night Chanting mode'}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-ink transition-colors hover:bg-subtle"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-ink transition-colors hover:bg-subtle sm:h-9 sm:w-9"
           >
             {darkMode ? (
               <Sun className="h-4 w-4 text-saffron" aria-hidden="true" />
@@ -123,10 +162,21 @@ export function TopBar({
             onClick={onOpenUpload}
             aria-label="Upload audio"
             title="Upload Audio"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-saffron text-xs font-semibold text-white transition-colors hover:bg-saffron-hover sm:h-auto sm:w-auto sm:px-4 sm:py-2 sm:text-sm"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-saffron text-xs font-semibold text-white transition-colors hover:bg-saffron-hover sm:h-auto sm:w-auto sm:px-4 sm:py-2 sm:text-sm"
           >
             <Upload className="h-4 w-4" aria-hidden="true" />
             <span className="hidden sm:inline">+ Upload Audio</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onExitApp}
+            aria-label="Exit app"
+            title="Exit app"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface text-muted transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 sm:h-9 sm:w-9 dark:hover:border-red-900 dark:hover:bg-red-950/60 dark:hover:text-red-400 xl:w-auto xl:px-2.5"
+          >
+            <Power className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="hidden text-xs font-medium xl:inline">Exit</span>
           </button>
         </div>
       </div>

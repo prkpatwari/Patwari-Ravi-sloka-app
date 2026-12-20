@@ -99,8 +99,60 @@ export interface SlokaEntry {
   lastPositionSec: number;
   bookmarks: SlokaBookmark[];
   queueOrder: number;
+  categoryOrder?: number;
+  driveFileId?: string;
+  driveFileName?: string;
+  driveSyncedAt?: number;
+  cloudOnly?: boolean;
+  cachedDurationSec?: number;
+  cachedSizeBytes?: number;
+  cachedFormatLabel?: string;
+  cachedOriginalName?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface DriveFolderFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  modifiedTime?: string;
+  appProperties?: Record<string, string>;
+}
+
+export interface DriveLibraryManifest {
+  version: 1;
+  appName: string;
+  updatedAt: number;
+  customCategories: string[];
+  slokas: Array<{
+    id: string;
+    title: string;
+    category: SlokaCategory;
+    tags: string[];
+    telugu: string;
+    sanskrit: string;
+    transliteration: string;
+    meaning: string;
+    source: string;
+    notes: string;
+    favorite: boolean;
+    learningStatus: LearningStatus;
+    playCount: number;
+    lastPositionSec: number;
+    bookmarks: SlokaBookmark[];
+    queueOrder: number;
+    categoryOrder?: number;
+    driveFileId?: string;
+    driveFileName?: string;
+    cachedDurationSec?: number;
+    cachedSizeBytes?: number;
+    cachedFormatLabel?: string;
+    cachedOriginalName?: string;
+    createdAt: number;
+    updatedAt: number;
+  }>;
 }
 
 export interface SoundSettings {

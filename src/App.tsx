@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Library, Power, Scissors, Sliders } from 'lucide-react';
 import { AudioLabView } from './components/AudioLabView';
 import { BottomMiniPlayer } from './components/BottomMiniPlayer';
+import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { ConfirmDeleteModal } from './components/ConfirmDeleteModal';
+import { DeityCelebrationOverlay } from './components/DeityCelebrationOverlay';
+import { DeityEasterEggPicker } from './components/DeityEasterEggPicker';
+import { DeleteCategoryModal } from './components/DeleteCategoryModal';
 import { EditSlokaModal } from './components/EditSlokaModal';
+import { GoogleDriveModal } from './components/GoogleDriveModal';
 import { LearnLyricsView } from './components/LearnLyricsView';
 import { LibraryView } from './components/LibraryView';
 import { NowPlayingSheet } from './components/NowPlayingSheet';
@@ -13,18 +19,25 @@ import { WallpaperModal, type WallpaperViewItem } from './components/WallpaperMo
 import { audioEngine } from './services/audioEngine';
 import {
   addBookmarkToSloka,
+  batchMoveSlokasToCategory,
   clearAllWallpapers,
+  createSlokaEntriesSharingAudio,
   createSlokaWithAudio,
   deleteSlokaAndAudio,
   deleteWallpaperBlob,
   exportAudioFile,
   getAudioBlob,
   getStorageUsageEstimate,
+  importNewSlokaFromDrive,
   initializeAndLoadLibrary,
   loadAllWallpapers,
+  offloadLocalAudioKeepDriveRef,
+  persistCategoryOrder,
   persistQueueOrder,
   removeBookmarkFromSloka,
+  restoreAudioBlobForSloka,
   saveCustomCategories,
+  saveHiddenDefaultCategories,
   saveWallpaperBlob,
   updateSlokaRecord,
 } from './services/storageDb';
@@ -44,6 +57,7 @@ import type {
 } from './types/sloka';
 import {
   cleanTitleFromFilename,
+  DEFAULT_CATEGORIES,
   DEFAULT_SOUND_SETTINGS,
   detectMatchingEqPreset,
   EQ_PRESETS,
@@ -52,8 +66,25 @@ import {
   formatTime,
   getNextSequenceIndex,
   isSupportedAudioFile,
-  moveItemInArray,
 } from './utils/audioUtils';
+import {
+  buildMoveCategoryPatch,
+  computeCategoryDeletePlan,
+  computeSectionReorder,
+  getNextCategoryOrder,
+  getVisibleCategories,
+  mergeCustomCategories,
+  validateCategoryName,
+} from './utils/categoryUtils';
+import {
+  buildMediaPositionState,
+  clampSeekPosition,
+  getMediaArtworkDataUri,
+} from './utils/playbackKeepAlive';
+import {
+  resolveDeityAnimationForCategory,
+  type DeityAnimationKey,
+} from './utils/deityAnimations';
 import {
   clampOverlayOpacity,
   DEFAULT_OVERLAY_OPACITY,
@@ -64,6 +95,17 @@ import {
 const SOUND_SETTINGS_KEY = 'patwari-ravi-sound-settings-v2';
 const THEME_STORAGE_KEY = 'patwari-ravi-theme-v2';
 const WALLPAPER_OPACITY_KEY = 'patwari-ravi-wallpaper-opacity-v1';
+const AUTO_DEITY_CELEBRATION_KEY = 'patwari-ravi-auto-celebration-v1';
+
+function loadAutoDeityCelebration(): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTO_DEITY_CELEBRATION_KEY);
+    if (raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 function loadWallpaperOpacity(): number {
   try {
@@ -113,6 +155,7 @@ export default function App() {
   const [slokas, setSlokas] = useState<SlokaEntry[]>([]);
   const [audioFiles, setAudioFiles] = useState<AudioFileSummary[]>([]);
   const [customCategories, setCustomCategories] = useState<string[]>([]);
+  const [hiddenDefaultCategories, setHiddenDefaultCategories] = useState<string[]>([]);
   const [activeSlokaId, setActiveSlokaId] = useState<string | null>(null);
   const [storageInfo, setStorageInfo] = useState<StorageUsageInfo>({
     blobBytes: 0,
@@ -140,9 +183,22 @@ export default function App() {
   // Overlays & Toasts
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadTargetCategory, setUploadTargetCategory] = useState<SlokaCategory | null>(null);
+  const [driveOpen, setDriveOpen] = useState(false);
+  const [driveInitialSubTab, setDriveInitialSubTab] = useState<'backup' | 'restore'>('backup');
   const [wallpaperOpen, setWallpaperOpen] = useState(false);
   const [editingSloka, setEditingSloka] = useState<SlokaEntry | null>(null);
   const [deletingSloka, setDeletingSloka] = useState<SlokaEntry | null>(null);
+  const [deletingCategory, setDeletingCategory] = useState<string | null>(null);
+  const [labPreloadSlokaId, setLabPreloadSlokaId] = useState<string | null>(null);
+  const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
+  const [appExited, setAppExited] = useState(false);
+  const [celebrationsOpen, setCelebrationsOpen] = useState(false);
+  const [autoDeityCelebrations, setAutoDeityCelebrations] = useState<boolean>(loadAutoDeityCelebration);
+  const [activeCelebration, setActiveCelebration] = useState<{
+    key: DeityAnimationKey;
+    nonce: number;
+  } | null>(null);
   const [toast, setToast] = useState<ToastNotice | null>(null);
 
   // Tab-wise & Category-wise Wallpapers (stored in IndexedDB)
@@ -160,12 +216,17 @@ export default function App() {
   const loopARef = useRef<number | null>(loopA);
   const loopBRef = useRef<number | null>(loopB);
   const japaDoneRef = useRef<number>(japaDone);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const appExitedRef = useRef<boolean>(appExited);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   selectedCategoryRef.current = selectedCategory;
   settingsRef.current = soundSettings;
   loopARef.current = loopA;
   loopBRef.current = loopB;
   japaDoneRef.current = japaDone;
+  isPlayingRef.current = isPlaying;
+  appExitedRef.current = appExited;
 
   const showToast = useCallback((message: string, tone: ToastNotice['tone'] = 'info') => {
     setToast({ id: String(Date.now()), message, tone });
@@ -191,6 +252,18 @@ export default function App() {
       // ignore
     }
   }, [wallpaperOpacity]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AUTO_DEITY_CELEBRATION_KEY, String(autoDeityCelebrations));
+    } catch {
+      // ignore
+    }
+  }, [autoDeityCelebrations]);
+
+  const triggerCelebration = useCallback((key: DeityAnimationKey) => {
+    setActiveCelebration((prev) => ({ key, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
 
   // Load saved tab wallpapers from IndexedDB on boot & revoke URLs on unmount
   useEffect(() => {
@@ -253,11 +326,12 @@ export default function App() {
   useEffect(() => {
     let mounted = true;
     initializeAndLoadLibrary()
-      .then(({ slokas: loadedSlokas, audioFiles: loadedAudio, customCategories: cats }) => {
+      .then(({ slokas: loadedSlokas, audioFiles: loadedAudio, customCategories: cats, hiddenDefaultCategories: hiddenDefaults }) => {
         if (!mounted) return;
         setSlokas(loadedSlokas);
         setAudioFiles(loadedAudio);
-        setCustomCategories(cats);
+        setCustomCategories(mergeCustomCategories(DEFAULT_CATEGORIES, cats, loadedSlokas));
+        setHiddenDefaultCategories(hiddenDefaults);
         if (loadedSlokas.length > 0) {
           setActiveSlokaId(loadedSlokas[0].id);
         }
@@ -295,6 +369,32 @@ export default function App() {
     for (const a of audioFiles) map[a.id] = a.originalName;
     return map;
   }, [audioFiles]);
+
+  const availableCategories = useMemo(
+    () =>
+      getVisibleCategories(
+        DEFAULT_CATEGORIES,
+        customCategories,
+        hiddenDefaultCategories,
+        slokas
+      ),
+    [customCategories, hiddenDefaultCategories, slokas]
+  );
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      All: slokas.length,
+      Favorites: 0,
+    };
+    for (const cat of availableCategories) {
+      counts[cat] = 0;
+    }
+    for (const s of slokas) {
+      if (s.favorite) counts.Favorites += 1;
+      counts[s.category] = (counts[s.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [slokas, availableCategories]);
 
   const filteredSlokas = useMemo(
     () =>
@@ -511,14 +611,35 @@ export default function App() {
   useEffect(() => {
     const el = audioEngine.element;
 
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const syncMediaPosition = () => {
+      if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') {
+        return;
+      }
+      const state = buildMediaPositionState(el.duration, el.playbackRate, el.currentTime);
+      if (!state) return;
+      try {
+        navigator.mediaSession.setPositionState(state);
+      } catch {
+        // ignore unsupported browser edge cases
+      }
+    };
+
+    const onPlay = () => {
+      setIsPlaying(true);
+      syncMediaPosition();
+    };
+    const onPause = () => {
+      setIsPlaying(false);
+      syncMediaPosition();
+    };
     const onLoadedMetadata = () => {
       if (Number.isFinite(el.duration) && el.duration > 0) setDuration(el.duration);
+      syncMediaPosition();
     };
     const onTimeUpdate = () => {
       const t = el.currentTime;
       setCurrentTime(t);
+      syncMediaPosition();
 
       // A–B Segment loop check
       const a = loopARef.current;
@@ -652,19 +773,123 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [soundSettings.sleepMode, showToast]);
 
-  // Media Session API
+  const releaseWakeLock = useCallback(() => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) {
+      void sentinel.release().catch(() => {});
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(async () => {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void>; addEventListener?: (event: string, cb: () => void) => void }> };
+    };
+    if (!nav.wakeLock || wakeLockRef.current || !isPlayingRef.current || appExitedRef.current) return;
+    try {
+      const sentinel = await nav.wakeLock.request('screen');
+      if (!isPlayingRef.current || appExitedRef.current) {
+        void sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLockRef.current = sentinel;
+      sentinel.addEventListener?.('release', () => {
+        if (wakeLockRef.current === sentinel) wakeLockRef.current = null;
+      });
+    } catch {
+      // Gracefully ignore when browser/battery saver rejects Wake Lock
+    }
+  }, []);
+
+  // Keep AudioContext awake and manage Screen Wake Lock during active playback
+  useEffect(() => {
+    if (isPlaying && !appExited) {
+      audioEngine.ensureResumed();
+      void requestWakeLock();
+    } else {
+      releaseWakeLock();
+    }
+  }, [isPlaying, appExited, requestWakeLock, releaseWakeLock]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (isPlayingRef.current && !appExitedRef.current) {
+        audioEngine.ensureResumed();
+        if (document.visibilityState === 'visible') {
+          void requestWakeLock();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      releaseWakeLock();
+    };
+  }, [requestWakeLock, releaseWakeLock]);
+
+  // Upgraded Media Session API for lock-screen & notification controls
   useEffect(() => {
     if (!('mediaSession' in navigator) || !activeSloka) return;
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: activeSloka.title,
-      artist: 'Patwari Ravi Sloka Player',
-      album: activeSloka.category,
+    const artworkUrl = getMediaArtworkDataUri();
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: activeSloka.title,
+        artist: 'Patwari Ravi Sloka Player',
+        album: activeSloka.category,
+        artwork: [
+          { src: artworkUrl, sizes: '256x256', type: 'image/svg+xml' },
+        ],
+      });
+    } catch {
+      // ignore
+    }
+
+    const safeSetHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null
+    ) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // ignore unsupported action on this browser
+      }
+    };
+
+    safeSetHandler('play', () => void handleTogglePlay());
+    safeSetHandler('pause', () => audioEngine.pause());
+    safeSetHandler('previoustrack', () => void handleStepTrack(-1));
+    safeSetHandler('nexttrack', () => void handleStepTrack(1));
+    safeSetHandler('seekbackward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      const el = audioEngine.element;
+      const next = clampSeekPosition(el.currentTime - offset, el.duration);
+      audioEngine.seek(next);
+      setCurrentTime(next);
     });
-    navigator.mediaSession.setActionHandler('play', () => void handleTogglePlay());
-    navigator.mediaSession.setActionHandler('pause', () => audioEngine.pause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => void handleStepTrack(-1));
-    navigator.mediaSession.setActionHandler('nexttrack', () => void handleStepTrack(1));
+    safeSetHandler('seekforward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      const el = audioEngine.element;
+      const next = clampSeekPosition(el.currentTime + offset, el.duration);
+      audioEngine.seek(next);
+      setCurrentTime(next);
+    });
+    safeSetHandler('seekto', (details) => {
+      if (typeof details.seekTime !== 'number') return;
+      const el = audioEngine.element;
+      const next = clampSeekPosition(details.seekTime, el.duration);
+      audioEngine.seek(next);
+      setCurrentTime(next);
+    });
+    safeSetHandler('stop', () => {
+      audioEngine.stopImmediately();
+      setIsPlaying(false);
+    });
   }, [activeSloka, handleTogglePlay, handleStepTrack]);
+
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+  }, [isPlaying]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -672,7 +897,7 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return;
-      if (uploadOpen || editingSloka || deletingSloka) return;
+      if (uploadOpen || editingSloka || deletingSloka || deletingCategory || driveOpen || wallpaperOpen || exitConfirmOpen || appExited) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -701,7 +926,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleTogglePlay, uploadOpen, editingSloka, deletingSloka]);
+  }, [handleTogglePlay, uploadOpen, editingSloka, deletingSloka, deletingCategory, driveOpen, wallpaperOpen, exitConfirmOpen, appExited]);
 
   const handleUploadFiles = async (
     items: Array<{ file: File; title: string; category: SlokaCategory }>
@@ -711,15 +936,22 @@ export default function App() {
     const addedAudios: AudioFileSummary[] = [];
     const nextBaseOrder =
       slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
+    const categoryOrderCursor = new Map<string, number>();
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
+      const currentCatCursor = categoryOrderCursor.has(item.category)
+        ? categoryOrderCursor.get(item.category)!
+        : getNextCategoryOrder(slokas, item.category);
+      categoryOrderCursor.set(item.category, currentCatCursor + 1);
+
       try {
         const res = await createSlokaWithAudio({
           file: item.file,
           title: item.title,
           category: item.category,
           queueOrder: nextBaseOrder + i,
+          categoryOrder: currentCatCursor,
         });
         addedSlokas.push(res.sloka);
         addedAudios.push(res.audio);
@@ -750,6 +982,45 @@ export default function App() {
     return failures;
   };
 
+  const handleSaveTrimmedToAllCategories = async (item: {
+    file: File;
+    title: string;
+    source?: string;
+  }) => {
+    const targetCategories =
+      availableCategories.length > 0 ? availableCategories : DEFAULT_CATEGORIES;
+    const baseQueueOrder = slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
+    const categoryOrderByCategory: Record<string, number> = {};
+    for (const cat of targetCategories) {
+      categoryOrderByCategory[cat] = getNextCategoryOrder(slokas, cat);
+    }
+
+    try {
+      const res = await createSlokaEntriesSharingAudio({
+        file: item.file,
+        title: item.title,
+        categories: targetCategories,
+        source: item.source,
+        baseQueueOrder,
+        categoryOrderByCategory,
+      });
+      const nextAudio = [...audioFiles, res.audio];
+      setSlokas((prev) => [...prev, ...res.slokas]);
+      setAudioFiles(nextAudio);
+      if (res.slokas[0]) setActiveSlokaId(res.slokas[0].id);
+      void refreshStorage(nextAudio);
+      showToast(
+        `Saved "${res.audio.title}" to all ${res.slokas.length} categories (1 shared audio file)`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Could not save extracted audio.',
+        'error'
+      );
+    }
+  };
+
   const handleQuickDropFiles = (files: FileList) => {
     const valid = Array.from(files).filter((f) => isSupportedAudioFile(f));
     if (valid.length === 0) {
@@ -759,7 +1030,7 @@ export default function App() {
     const targetCat: SlokaCategory =
       selectedCategory !== 'All' && selectedCategory !== 'Favorites'
         ? selectedCategory
-        : 'Daily Chants';
+        : availableCategories[0] ?? 'Daily Chants';
     void handleUploadFiles(
       valid.map((file) => ({
         file,
@@ -816,17 +1087,90 @@ export default function App() {
       setNowPlayingOpen(false);
     }
     void refreshStorage(remainingAudios);
-    showToast(`Deleted "${target.title}" (freed ${formatFileSize(freedBytes)})`, 'success');
+    showToast(
+      deletedAudioId
+        ? `Deleted "${target.title}" (freed ${formatFileSize(freedBytes)})`
+        : `Removed "${target.title}" from ${target.category} (shared audio kept for other categories)`,
+      'success'
+    );
   };
 
   const handleReorderQueue = async (fromIdx: number, toIdx: number) => {
-    const reordered = moveItemInArray(filteredSlokas, fromIdx, toIdx);
-    const reorderedIds = new Set(reordered.map((r) => r.id));
-    const untouched = slokas.filter((s) => !reorderedIds.has(s.id));
-    const merged = [...reordered, ...untouched].map((s, idx) => ({ ...s, queueOrder: idx }));
-    setSlokas(merged);
+    const result = computeSectionReorder(
+      slokas,
+      filteredSlokas,
+      fromIdx,
+      toIdx,
+      selectedCategory
+    );
+    if (result.nextSlokas === slokas) return;
+
+    setSlokas(result.nextSlokas);
     setSortBy('sequence');
-    await persistQueueOrder(merged.map((s) => s.id));
+    if (result.mode === 'category') {
+      await persistCategoryOrder(result.categoryUpdates);
+    } else {
+      await persistQueueOrder(result.queueOrderedIds);
+    }
+  };
+
+  const handleMoveSlokaToCategory = async (
+    slokaId: string,
+    targetCategory: SlokaCategory
+  ) => {
+    const patch = buildMoveCategoryPatch(slokas, slokaId, targetCategory);
+    if (!patch) return;
+    const { sloka } = await updateSlokaRecord(slokaId, patch);
+    setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    showToast(`Moved "${sloka.title}" to ${targetCategory}`, 'success');
+  };
+
+  const handleSendToAudioLab = (slokaId: string) => {
+    const target = slokas.find((s) => s.id === slokaId);
+    if (!target) return;
+    if (!target.audioId) {
+      showToast('Restore this file from Google Drive first to open it in Audio Lab.', 'warning');
+      return;
+    }
+    setLabPreloadSlokaId(slokaId);
+    setActiveTab('lab');
+    showToast(`Loaded "${target.title}" in Audio Lab`, 'info');
+  };
+
+  const handleConfirmExitApp = () => {
+    const current = activeSlokaRef.current;
+    const el = audioEngine.element;
+    if (current && Number.isFinite(el.duration) && el.duration > 45 && el.currentTime > 3) {
+      lastSavedPosRef.current = el.currentTime;
+      void updateSlokaRecord(current.id, { lastPositionSec: el.currentTime });
+    }
+    audioEngine.stopImmediately();
+    releaseWakeLock();
+    setIsPlaying(false);
+    setExitConfirmOpen(false);
+    setNowPlayingOpen(false);
+    setUploadOpen(false);
+    setDriveOpen(false);
+    setWallpaperOpen(false);
+    setEditingSloka(null);
+    setDeletingSloka(null);
+    setAppExited(true);
+
+    try {
+      const cap = (
+        window as unknown as {
+          Capacitor?: { Plugins?: { App?: { exitApp?: () => void } } };
+        }
+      ).Capacitor;
+      cap?.Plugins?.App?.exitApp?.();
+    } catch {
+      // ignore outside Capacitor Android runtime
+    }
+    try {
+      window.close();
+    } catch {
+      // ignore browser restrictions on closing non-script-opened tabs
+    }
   };
 
   const handleToggleFavorite = async (slokaId: string) => {
@@ -836,10 +1180,184 @@ export default function App() {
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
   };
 
-  const handleAddCustomCategory = (cat: string) => {
-    const next = [...customCategories, cat];
+  const handleAddCustomCategory = (cat: string): boolean => {
+    const cleanedCandidate = cat.replace(/\s+/g, ' ').trim();
+    const hiddenMatch = hiddenDefaultCategories.find(
+      (h) => h.trim().toLowerCase() === cleanedCandidate.toLowerCase()
+    );
+    if (hiddenMatch) {
+      const nextHidden = hiddenDefaultCategories.filter(
+        (h) => h.trim().toLowerCase() !== hiddenMatch.trim().toLowerCase()
+      );
+      setHiddenDefaultCategories(nextHidden);
+      void saveHiddenDefaultCategories(nextHidden);
+      showToast(`Restored category "${hiddenMatch}"`, 'success');
+      return true;
+    }
+
+    const check = validateCategoryName(cat, availableCategories);
+    if (!check.valid) {
+      if (check.error) showToast(check.error, 'warning');
+      return false;
+    }
+    const next = [...customCategories, check.cleaned];
     setCustomCategories(next);
     void saveCustomCategories(next);
+    showToast(`Added category "${check.cleaned}"`, 'success');
+    return true;
+  };
+
+  const handleConfirmDeleteCategory = async (destinationCategory?: string) => {
+    if (!deletingCategory) return;
+    const target = deletingCategory;
+    const plan = computeCategoryDeletePlan({
+      targetCategory: target,
+      destinationCategory,
+      defaultCategories: DEFAULT_CATEGORIES,
+      customCategories,
+      hiddenDefaultCategories,
+      allSlokas: slokas,
+    });
+
+    if (!plan.ok) {
+      showToast(plan.error ?? 'Could not delete section.', 'warning');
+      setDeletingCategory(null);
+      return;
+    }
+
+    setDeletingCategory(null);
+
+    if (plan.slokaUpdates.length > 0) {
+      const patchMap = new Map(plan.slokaUpdates.map((u) => [u.id, u]));
+      setSlokas((prev) =>
+        prev.map((s) => {
+          const patch = patchMap.get(s.id);
+          return patch ? { ...s, category: patch.category, categoryOrder: patch.categoryOrder } : s;
+        })
+      );
+      await batchMoveSlokasToCategory(plan.slokaUpdates);
+    }
+
+    setCustomCategories(plan.nextCustomCategories);
+    setHiddenDefaultCategories(plan.nextHiddenDefaultCategories);
+    await saveCustomCategories(plan.nextCustomCategories);
+    await saveHiddenDefaultCategories(plan.nextHiddenDefaultCategories);
+
+    if (selectedCategory.trim().toLowerCase() === target.trim().toLowerCase()) {
+      setSelectedCategory(plan.nextSelectedCategory);
+    }
+
+    if (plan.slokaUpdates.length > 0) {
+      const destName = plan.slokaUpdates[0].category;
+      showToast(
+        `Removed "${target}" · moved ${plan.slokaUpdates.length} ${plan.slokaUpdates.length === 1 ? 'track' : 'tracks'} to "${destName}"`,
+        'success'
+      );
+    } else {
+      showToast(`Removed "${target}" section`, 'info');
+    }
+  };
+
+  const handleMergeCustomCategories = (incoming: string[]) => {
+    const merged = mergeCustomCategories(DEFAULT_CATEGORIES, [...customCategories, ...incoming], slokas);
+    if (merged.length !== customCategories.length) {
+      setCustomCategories(merged);
+      void saveCustomCategories(merged);
+    }
+  };
+
+  const handleOpenUploadForCategory = (targetCat?: SlokaCategory) => {
+    if (targetCat && targetCat !== 'All' && targetCat !== 'Favorites') {
+      setUploadTargetCategory(targetCat);
+    } else if (selectedCategory !== 'All' && selectedCategory !== 'Favorites') {
+      setUploadTargetCategory(selectedCategory);
+    } else {
+      setUploadTargetCategory(availableCategories[0] ?? 'Daily Chants');
+    }
+    setUploadOpen(true);
+  };
+
+  const handleOpenDrive = (tab: 'backup' | 'restore' = 'backup') => {
+    setDriveInitialSubTab(tab);
+    setDriveOpen(true);
+  };
+
+  const handleMarkBackedUp = async (
+    slokaId: string,
+    driveInfo: { driveFileId: string; driveFileName: string; driveSyncedAt: number }
+  ) => {
+    const { sloka } = await updateSlokaRecord(slokaId, {
+      driveFileId: driveInfo.driveFileId,
+      driveFileName: driveInfo.driveFileName,
+      driveSyncedAt: driveInfo.driveSyncedAt,
+    });
+    setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+  };
+
+  const handleOffloadLocalAudio = async (
+    slokaId: string,
+    driveInfo: {
+      driveFileId: string;
+      driveFileName: string;
+      driveSyncedAt: number;
+      cachedDurationSec?: number;
+      cachedSizeBytes?: number;
+      cachedFormatLabel?: string;
+      cachedOriginalName?: string;
+    }
+  ): Promise<number> => {
+    if (activeSlokaId === slokaId) {
+      audioEngine.unload();
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDuration(0);
+    }
+    const { sloka, deletedAudioId, freedBytes } = await offloadLocalAudioKeepDriveRef(
+      slokaId,
+      driveInfo
+    );
+    setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    if (deletedAudioId) {
+      const remaining = audioFiles.filter((a) => a.id !== deletedAudioId);
+      setAudioFiles(remaining);
+      void refreshStorage(remaining);
+    }
+    return freedBytes;
+  };
+
+  const handleRestoreExistingSloka = async (
+    slokaId: string,
+    blob: Blob,
+    meta: {
+      fileName: string;
+      mimeType?: string;
+      driveFileId: string;
+      driveFileName: string;
+      fallbackDurationSec?: number;
+    }
+  ) => {
+    const { sloka, audio } = await restoreAudioBlobForSloka(slokaId, blob, meta);
+    setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    setAudioFiles((prev) => {
+      const next = [...prev.filter((a) => a.id !== audio.id), audio];
+      void refreshStorage(next);
+      return next;
+    });
+  };
+
+  const handleImportNewFromDrive = async (
+    blob: Blob,
+    meta: Parameters<typeof importNewSlokaFromDrive>[1]
+  ) => {
+    const { sloka, audio } = await importNewSlokaFromDrive(blob, meta);
+    setSlokas((prev) => [...prev, sloka]);
+    setAudioFiles((prev) => {
+      const next = [...prev, audio];
+      void refreshStorage(next);
+      return next;
+    });
+    if (!activeSlokaId) setActiveSlokaId(sloka.id);
+    handleMergeCustomCategories([sloka.category]);
   };
 
   const handleApplyPreset = (preset: EqPresetKey) => {
@@ -950,6 +1468,31 @@ export default function App() {
   const activeWallpaperKey = resolveActiveWallpaperKey(activeTab, selectedCategory, wallpapers);
   const activeWallpaper = activeWallpaperKey ? wallpapers[activeWallpaperKey] ?? null : null;
 
+  if (appExited) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-canvas px-5 py-12 text-ink">
+        <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-8 text-center shadow-sm">
+          <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-saffron-soft text-saffron">
+            <Power className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <h1 className="font-display mt-4 text-2xl font-semibold tracking-tight text-ink">
+            Session Ended
+          </h1>
+          <p className="mt-2 text-sm text-muted">
+            Patwari Ravi Sloka Player has stopped playback cleanly. All your stored audio files, categories, and wallpapers remain safe inside the app.
+          </p>
+          <button
+            type="button"
+            onClick={() => setAppExited(false)}
+            className="mt-6 inline-flex items-center justify-center rounded-lg bg-saffron px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-saffron-hover"
+          >
+            Reopen Player
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`relative min-h-screen text-ink ${activeWallpaper ? 'bg-transparent' : 'bg-canvas'}`}>
       {/* Tab-wise Custom Wallpaper Layer */}
@@ -979,42 +1522,51 @@ export default function App() {
         storageInfo={storageInfo}
         darkMode={darkMode}
         hasActiveWallpaper={Boolean(activeWallpaper)}
+        hasDriveBackups={slokas.some((s) => Boolean(s.driveFileId))}
+        hasActiveCelebration={Boolean(activeCelebration)}
         onToggleDarkMode={() => setDarkMode((p) => !p)}
+        onOpenCelebrations={() => setCelebrationsOpen(true)}
+        onOpenDrive={() => handleOpenDrive('backup')}
         onOpenWallpapers={() => setWallpaperOpen(true)}
-        onOpenUpload={() => setUploadOpen(true)}
-        onGoHome={() => setActiveTab('library')}
+        onOpenUpload={() => handleOpenUploadForCategory()}
+        onExitApp={() => setExitConfirmOpen(true)}
+        onGoHome={() => {
+          setActiveTab('library');
+          if (activeTab === 'library') triggerCelebration('diwali');
+        }}
       />
 
-      {/* Primary 3-Tab Workspace Navigation */}
+      {/* Primary 4-Tab Workspace Navigation */}
       <nav
         aria-label="Workspace sections"
         className="border-b border-line bg-surface"
       >
-        <div className="mx-auto flex max-w-[1360px] items-center gap-6 px-4 sm:px-6">
+        <div className="mx-auto flex max-w-[1360px] items-center gap-3 overflow-x-auto px-3 sm:gap-7 sm:px-6">
           {(
             [
-              { id: 'library', label: 'Library' },
-              { id: 'learn', label: 'Learn & Lyrics' },
-              { id: 'sound', label: 'Sound Studio' },
-              { id: 'lab', label: 'Audio Lab' },
-            ] as Array<{ id: AppTab; label: string }>
-          ).map((tab) => {
-            const active = activeTab === tab.id;
+              { id: 'library', label: 'Library', Icon: Library },
+              { id: 'learn', label: 'Learn & Lyrics', Icon: BookOpen },
+              { id: 'sound', label: 'Sound Studio', Icon: Sliders },
+              { id: 'lab', label: 'Audio Lab', Icon: Scissors },
+            ] as Array<{ id: AppTab; label: string; Icon: typeof Library }>
+          ).map(({ id, label, Icon }) => {
+            const active = activeTab === id;
             return (
               <button
-                key={tab.id}
+                key={id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
-                onClick={() => setActiveTab(tab.id)}
-                className={`relative whitespace-nowrap py-3 text-sm font-medium transition-colors ${
-                  active ? 'text-saffron font-semibold' : 'text-muted hover:text-ink'
+                onClick={() => setActiveTab(id)}
+                className={`relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap py-3 text-[12.5px] transition-colors sm:gap-1.5 sm:text-sm ${
+                  active ? 'font-semibold text-saffron' : 'font-medium text-muted hover:text-ink'
                 }`}
               >
-                {tab.label}
+                <Icon className="h-3.5 w-3.5 shrink-0 sm:h-4 sm:w-4" aria-hidden="true" />
+                {label}
                 {active && (
                   <span
                     aria-hidden="true"
-                    className="absolute right-0 bottom-0 left-0 h-[2px] bg-saffron"
+                    className="absolute right-0 bottom-0 left-0 h-[2.5px] rounded-t-full bg-saffron"
                   />
                 )}
               </button>
@@ -1037,6 +1589,9 @@ export default function App() {
             slokas={filteredSlokas}
             totalCount={slokas.length}
             customCategories={customCategories}
+            availableCategories={availableCategories}
+            categoryCounts={categoryCounts}
+            darkMode={darkMode}
             audioById={audioById}
             activeSlokaId={activeSlokaId}
             isPlaying={isPlaying}
@@ -1044,11 +1599,21 @@ export default function App() {
             selectedCategory={selectedCategory}
             sortBy={sortBy}
             onSearchChange={setSearchQuery}
-            onCategoryChange={setSelectedCategory}
+            onCategoryChange={(cat) => {
+              setSelectedCategory(cat);
+              if (autoDeityCelebrations && cat !== selectedCategory) {
+                const animKey = resolveDeityAnimationForCategory(cat);
+                if (animKey) triggerCelebration(animKey);
+              }
+            }}
             onSortChange={setSortBy}
             onSelectSloka={(id, autoPlay) => void handleSelectSloka(id, autoPlay)}
             onToggleFavorite={(id) => void handleToggleFavorite(id)}
             onReorderQueue={(from, to) => void handleReorderQueue(from, to)}
+            onMoveSlokaToCategory={(id, targetCat) => void handleMoveSlokaToCategory(id, targetCat)}
+            onSendToAudioLab={handleSendToAudioLab}
+            onAddCustomCategory={handleAddCustomCategory}
+            onRequestDeleteCategory={(cat) => setDeletingCategory(cat)}
             onOpenEdit={(sloka) => setEditingSloka(sloka)}
             onDownloadAudio={(audioId) => {
               void exportAudioFile(audioId).catch((err) =>
@@ -1056,7 +1621,8 @@ export default function App() {
               );
             }}
             onRequestDelete={(sloka) => setDeletingSloka(sloka)}
-            onOpenUpload={() => setUploadOpen(true)}
+            onOpenUpload={(targetCat) => handleOpenUploadForCategory(targetCat)}
+            onOpenDriveRestore={() => handleOpenDrive('restore')}
             onQuickDropFiles={handleQuickDropFiles}
             onPlayCategorySequence={() => void handlePlayCategorySequence()}
             onClearFilters={() => {
@@ -1148,12 +1714,16 @@ export default function App() {
           <AudioLabView
             slokas={slokas}
             customCategories={customCategories}
+            availableCategories={availableCategories}
+            preloadSlokaId={labPreloadSlokaId}
+            onPreloadConsumed={() => setLabPreloadSlokaId(null)}
             onSaveTrimmedToLibrary={async (item) => {
               const failures = await handleUploadFiles([item]);
               if (failures.length === 0) {
                 showToast(`Saved trimmed "${item.title}" to Library`, 'success');
               }
             }}
+            onSaveTrimmedToAllCategories={handleSaveTrimmedToAllCategories}
             onToast={showToast}
           />
         )}
@@ -1231,19 +1801,40 @@ export default function App() {
       <UploadModal
         open={uploadOpen}
         customCategories={customCategories}
+        availableCategories={availableCategories}
         defaultCategory={
-          selectedCategory !== 'All' && selectedCategory !== 'Favorites'
+          uploadTargetCategory ||
+          (selectedCategory !== 'All' && selectedCategory !== 'Favorites'
             ? selectedCategory
-            : 'Daily Chants'
+            : availableCategories[0] ?? 'Daily Chants')
         }
-        onClose={() => setUploadOpen(false)}
+        onClose={() => {
+          setUploadOpen(false);
+          setUploadTargetCategory(null);
+        }}
         onUploadFiles={handleUploadFiles}
+      />
+
+      <GoogleDriveModal
+        open={driveOpen}
+        initialSubTab={driveInitialSubTab}
+        slokas={slokas}
+        audioById={audioById}
+        customCategories={customCategories}
+        onClose={() => setDriveOpen(false)}
+        onMarkBackedUp={handleMarkBackedUp}
+        onOffloadLocalAudio={handleOffloadLocalAudio}
+        onRestoreExistingSloka={handleRestoreExistingSloka}
+        onImportNewFromDrive={handleImportNewFromDrive}
+        onMergeCustomCategories={handleMergeCustomCategories}
+        onToast={showToast}
       />
 
       <EditSlokaModal
         open={Boolean(editingSloka)}
         sloka={editingSloka}
         customCategories={customCategories}
+        availableCategories={availableCategories}
         onClose={() => setEditingSloka(null)}
         onAddCustomCategory={handleAddCustomCategory}
         onSave={handleSaveEdit}
@@ -1262,11 +1853,44 @@ export default function App() {
         onConfirm={() => void handleConfirmDelete()}
       />
 
+      <DeleteCategoryModal
+        open={Boolean(deletingCategory)}
+        categoryName={deletingCategory ?? ''}
+        trackCount={
+          deletingCategory
+            ? slokas.filter(
+                (s) => s.category.trim().toLowerCase() === deletingCategory.trim().toLowerCase()
+              ).length
+            : 0
+        }
+        destinationOptions={
+          deletingCategory
+            ? availableCategories.filter(
+                (c) => c.trim().toLowerCase() !== deletingCategory.trim().toLowerCase()
+              )
+            : []
+        }
+        onCancel={() => setDeletingCategory(null)}
+        onConfirm={(dest) => void handleConfirmDeleteCategory(dest)}
+      />
+
+      <ConfirmActionModal
+        open={exitConfirmOpen}
+        title="Exit Patwari Ravi Sloka Player?"
+        description="Playback will stop, your current position will be saved, and all stored audio files remain safe inside the app."
+        confirmLabel="Stop & Exit"
+        cancelLabel="Stay in App"
+        tone="primary"
+        onCancel={() => setExitConfirmOpen(false)}
+        onConfirm={handleConfirmExitApp}
+      />
+
       <WallpaperModal
         open={wallpaperOpen}
         activeTab={activeTab}
         selectedCategory={selectedCategory}
         customCategories={customCategories}
+        availableCategories={availableCategories}
         wallpapers={wallpapers}
         overlayOpacity={wallpaperOpacity}
         onChangeOverlayOpacity={(op) => setWallpaperOpacity(clampOverlayOpacity(op))}
@@ -1274,6 +1898,21 @@ export default function App() {
         onRemoveWallpaper={handleRemoveWallpaper}
         onClearAllWallpapers={handleClearAllWallpapers}
         onClose={() => setWallpaperOpen(false)}
+      />
+
+      <DeityEasterEggPicker
+        open={celebrationsOpen}
+        autoPlayOnDeityTab={autoDeityCelebrations}
+        onToggleAutoPlay={setAutoDeityCelebrations}
+        onTrigger={triggerCelebration}
+        onClose={() => setCelebrationsOpen(false)}
+      />
+
+      <DeityCelebrationOverlay
+        animationKey={activeCelebration?.key ?? null}
+        nonce={activeCelebration?.nonce ?? 0}
+        darkMode={darkMode}
+        onComplete={() => setActiveCelebration(null)}
       />
 
       {toast && (

@@ -15,6 +15,7 @@ import {
 interface UploadModalProps {
   open: boolean;
   customCategories: string[];
+  availableCategories?: string[];
   defaultCategory?: SlokaCategory;
   onClose: () => void;
   onUploadFiles: (
@@ -25,6 +26,7 @@ interface UploadModalProps {
 export function UploadModal({
   open,
   customCategories,
+  availableCategories,
   defaultCategory = 'Daily Chants',
   onClose,
   onUploadFiles,
@@ -34,7 +36,10 @@ export function UploadModal({
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const allCategories = [...DEFAULT_CATEGORIES, ...customCategories];
+  const allCategories =
+    availableCategories && availableCategories.length > 0
+      ? availableCategories
+      : [...DEFAULT_CATEGORIES, ...customCategories];
 
   useEffect(() => {
     if (!open) {
@@ -138,7 +143,7 @@ export function UploadModal({
         <div className="flex items-start justify-between border-b border-line px-6 py-4">
           <div>
             <h2 id="upload-modal-title" className="font-display text-xl font-semibold text-ink">
-              Upload Audio to App
+              {defaultCategory ? `Upload Audio to ${defaultCategory}` : 'Upload Audio to App'}
             </h2>
             <p className="mt-0.5 text-xs text-muted">
               {SUPPORTED_AUDIO_EXTENSIONS.map((e) => e.toUpperCase()).join(', ')} · Saved persistently in IndexedDB

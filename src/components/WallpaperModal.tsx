@@ -23,6 +23,7 @@ interface WallpaperModalProps {
   activeTab: AppTab;
   selectedCategory: string;
   customCategories: string[];
+  availableCategories?: string[];
   wallpapers: Record<string, WallpaperViewItem>;
   overlayOpacity: number;
   onChangeOverlayOpacity: (opacity: number) => void;
@@ -37,6 +38,7 @@ export function WallpaperModal({
   activeTab,
   selectedCategory,
   customCategories,
+  availableCategories,
   wallpapers,
   overlayOpacity,
   onChangeOverlayOpacity,
@@ -64,11 +66,14 @@ export function WallpaperModal({
 
   if (!open) return null;
 
+  const baseCategories =
+    availableCategories && availableCategories.length > 0
+      ? availableCategories
+      : [...DEFAULT_CATEGORIES, ...customCategories];
   const extraCategories = [
-    ...DEFAULT_CATEGORIES.filter(
+    ...baseCategories.filter(
       (c) => !(FEATURED_CATEGORY_WALLPAPERS as readonly string[]).includes(c)
     ),
-    ...customCategories,
     'Favorites',
   ];
 

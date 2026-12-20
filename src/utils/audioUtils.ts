@@ -325,11 +325,18 @@ export function filterAndSortSlokas(
     );
   });
 
+  const isSpecificCategory = options.category !== 'All' && options.category !== 'Favorites';
   const sorted = [...filtered];
   sorted.sort((a, b) => {
     switch (options.sortBy) {
-      case 'sequence':
+      case 'sequence': {
+        if (isSpecificCategory) {
+          const oa = typeof a.categoryOrder === 'number' && Number.isFinite(a.categoryOrder) ? a.categoryOrder : a.queueOrder;
+          const ob = typeof b.categoryOrder === 'number' && Number.isFinite(b.categoryOrder) ? b.categoryOrder : b.queueOrder;
+          return oa - ob || a.createdAt - b.createdAt;
+        }
         return a.queueOrder - b.queueOrder || a.createdAt - b.createdAt;
+      }
       case 'title-asc':
         return a.title.localeCompare(b.title);
       case 'recent':

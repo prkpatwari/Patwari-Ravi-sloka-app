@@ -66,6 +66,78 @@ jobs:
           ./node_modules/.bin/cap add android
           ./node_modules/.bin/cap sync android
 
+      - name: Add background playback permissions to AndroidManifest.xml
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          perms = [
+              "android.permission.WAKE_LOCK",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+          ]
+          missing = [
+              f'    <uses-permission android:name="{p}" />'
+              for p in perms
+              if p not in text
+          ]
+          if missing:
+              anchor = "<application"
+              idx = text.find(anchor)
+              if idx == -1:
+                  raise SystemExit("Could not locate <application> in AndroidManifest.xml")
+              block = "\n".join(missing) + "\n\n    "
+              manifest.write_text(text[:idx] + block + text[idx:], encoding="utf-8")
+              print("Added permissions:", ", ".join(perms))
+          else:
+              print("Background playback permissions already present.")
+          PY
+
+      - name: Restore persistent APK signing keystore (keeps app data on updates)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-com-patwariravi-slokaplayer-v1
+
+      - name: Ensure debug keystore exists
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Patwari Ravi Sloka Player,O=Android,C=US"
+            echo "Generated initial persistent debug keystore."
+          else
+            echo "Reusing cached signing keystore so APK updates preserve existing files."
+          fi
+
+      - name: Set incremental versionCode so APK updates install cleanly
+        run: |
+          python3 - << 'PY'
+          import os, re
+          from pathlib import Path
+          gradle = Path("android/app/build.gradle")
+          if not gradle.exists():
+              gradle = Path("android/app/build.gradle.kts")
+          if not gradle.exists():
+              raise SystemExit("Could not locate android/app/build.gradle")
+          text = gradle.read_text(encoding="utf-8")
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          ver_code = 100 + run_num
+          ver_name = f"1.0.{run_num}"
+          text = re.sub(r'versionCode\s+\d+', f'versionCode {ver_code}', text, count=1)
+          text = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', text, count=1)
+          gradle.write_text(text, encoding="utf-8")
+          print(f"Updated APK version to {ver_name} (code {ver_code})")
+          PY
+
       - name: Build Android debug APK
         working-directory: android
         run: |

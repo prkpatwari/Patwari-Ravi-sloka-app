@@ -10,29 +10,29 @@
 }
 
 :root {
-  --bg-canvas: #FAF6EF;
-  --bg-surface: #FFFDF9;
-  --bg-subtle: #F1EAE0;
-  --border-line: #E3D8C8;
-  --text-ink: #1F1A17;
-  --text-muted: #64584C;
-  --accent-saffron: #B45309;
-  --accent-saffron-hover: #92400E;
-  --accent-soft: #FBEBD7;
-  --track-line: #D7CBB9;
+  --bg-canvas: #F7F4EE;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F0EAE0;
+  --border-line: #E4DBCE;
+  --text-ink: #1E1A17;
+  --text-muted: #665B50;
+  --accent-saffron: #C2591A;
+  --accent-saffron-hover: #A34812;
+  --accent-soft: #FDEEE1;
+  --track-line: #D8CCBB;
 }
 
 .dark {
-  --bg-canvas: #141210;
-  --bg-surface: #1D1916;
-  --bg-subtle: #28221D;
+  --bg-canvas: #131110;
+  --bg-surface: #1C1917;
+  --bg-subtle: #27221E;
   --border-line: #383029;
-  --text-ink: #F5EFE6;
-  --text-muted: #B6A99A;
-  --accent-saffron: #E08A3C;
-  --accent-saffron-hover: #EB9B52;
-  --accent-soft: #312316;
-  --track-line: #493F36;
+  --text-ink: #F5F0E8;
+  --text-muted: #B9AA9A;
+  --accent-saffron: #EB9447;
+  --accent-saffron-hover: #F2A663;
+  --accent-soft: #332215;
+  --track-line: #4C4137;
 }
 
 @layer base {
@@ -220,6 +220,135 @@ input[type="range"].eq-slider::-moz-range-thumb {
   background: var(--accent-saffron);
   border: 2px solid var(--bg-surface);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+}
+
+/* Hindu deity easter egg celebration animations */
+@keyframes blessing-fall {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10vh, 0) rotate(0deg) scale(var(--p-scale, 1));
+  }
+  12% {
+    opacity: 0.95;
+  }
+  82% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--p-drift, 0px), 106vh, 0) rotate(var(--p-rot, 180deg)) scale(var(--p-scale, 1));
+  }
+}
+
+@keyframes blessing-float-up {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 108vh, 0) rotate(0deg) scale(var(--p-scale, 1));
+  }
+  14% {
+    opacity: 0.95;
+  }
+  82% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--p-drift, 0px), -12vh, 0) rotate(var(--p-rot, 40deg)) scale(var(--p-scale, 1));
+  }
+}
+
+@keyframes blessing-emblem-pop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.82);
+  }
+  15% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1.03);
+  }
+  24% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -18px, 0) scale(0.95);
+  }
+}
+
+@keyframes blessing-halo-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes blessing-ripple {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.75);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+@keyframes blessing-bell-swing {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  20% {
+    transform: rotate(10deg);
+  }
+  45% {
+    transform: rotate(-9deg);
+  }
+  70% {
+    transform: rotate(6deg);
+  }
+  85% {
+    transform: rotate(-3deg);
+  }
+}
+
+.blessing-particle-fall {
+  animation-name: blessing-fall;
+  animation-timing-function: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  animation-fill-mode: both;
+  will-change: transform, opacity;
+}
+
+.blessing-particle-float-up {
+  animation-name: blessing-float-up;
+  animation-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);
+  animation-fill-mode: both;
+  will-change: transform, opacity;
+}
+
+.blessing-emblem-pop {
+  animation-name: blessing-emblem-pop;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+  will-change: transform, opacity;
+}
+
+.blessing-halo-spin {
+  animation: blessing-halo-spin 16s linear infinite;
+}
+
+.blessing-ripple {
+  animation: blessing-ripple 2.4s ease-out infinite;
+}
+
+.blessing-bell-swing {
+  transform-origin: top center;
+  animation: blessing-bell-swing 1.9s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -36,6 +36,9 @@ class SlokaAudioEngine {
     this.audioEl = new Audio();
     this.audioEl.preload = 'auto';
     this.audioEl.crossOrigin = 'anonymous';
+    (this.audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+    this.audioEl.setAttribute('playsinline', '');
+    this.audioEl.setAttribute('webkit-playsinline', '');
     this.setPreservesPitch(true);
   }
 
@@ -236,6 +239,29 @@ class SlokaAudioEngine {
     }
 
     this.audioEl.pause();
+  }
+
+  public ensureResumed(): void {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  }
+
+  public stopImmediately(): void {
+    if (this.fadeTimer) {
+      window.clearTimeout(this.fadeTimer);
+      this.fadeTimer = null;
+    }
+    if (this.fadeGain && this.ctx) {
+      try {
+        this.fadeGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.fadeGain.gain.setValueAtTime(1, this.ctx.currentTime);
+      } catch {
+        // ignore
+      }
+    }
+    this.audioEl.pause();
+    this.stopDrone();
   }
 
   public seek(timeSec: number): void {

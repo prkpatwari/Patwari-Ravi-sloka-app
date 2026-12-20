@@ -152,6 +152,15 @@ function normalizeSloka(raw: Partial<SlokaEntry> & { practiceCount?: number; mas
     lastPositionSec: Number.isFinite(raw.lastPositionSec) ? Number(raw.lastPositionSec) : 0,
     bookmarks: Array.isArray(raw.bookmarks) ? raw.bookmarks : [],
     queueOrder: Number.isFinite(raw.queueOrder) ? Number(raw.queueOrder) : index,
+    categoryOrder: Number.isFinite(raw.categoryOrder) ? Number(raw.categoryOrder) : undefined,
+    driveFileId: typeof raw.driveFileId === 'string' ? raw.driveFileId : undefined,
+    driveFileName: typeof raw.driveFileName === 'string' ? raw.driveFileName : undefined,
+    driveSyncedAt: Number.isFinite(raw.driveSyncedAt) ? Number(raw.driveSyncedAt) : undefined,
+    cloudOnly: Boolean(raw.cloudOnly),
+    cachedDurationSec: Number.isFinite(raw.cachedDurationSec) ? Number(raw.cachedDurationSec) : undefined,
+    cachedSizeBytes: Number.isFinite(raw.cachedSizeBytes) ? Number(raw.cachedSizeBytes) : undefined,
+    cachedFormatLabel: typeof raw.cachedFormatLabel === 'string' ? raw.cachedFormatLabel : undefined,
+    cachedOriginalName: typeof raw.cachedOriginalName === 'string' ? raw.cachedOriginalName : undefined,
     createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
     updatedAt: Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : Date.now(),
   };
@@ -177,6 +186,7 @@ export async function initializeAndLoadLibrary(): Promise<{
   slokas: SlokaEntry[];
   audioFiles: AudioFileSummary[];
   customCategories: string[];
+  hiddenDefaultCategories: string[];
 }> {
   const db = await openDatabase();
   const metaTx = db.transaction(META_STORE, 'readonly');
@@ -257,14 +267,18 @@ export async function loadAllLibraryRecords(): Promise<{
   slokas: SlokaEntry[];
   audioFiles: AudioFileSummary[];
   customCategories: string[];
+  hiddenDefaultCategories: string[];
 }> {
   const db = await openDatabase();
   const tx = db.transaction([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readonly');
-  const [rawSlokas, rawAudio, savedCats] = await Promise.all([
+  const [rawSlokas, rawAudio, savedCats, hiddenDefaults] = await Promise.all([
     idbRequest<Array<Partial<SlokaEntry>>>(tx.objectStore(SLOKA_STORE).getAll()),
     idbRequest<AudioFileRecord[]>(tx.objectStore(AUDIO_STORE).getAll()),
     idbRequest<{ key: string; value: string[] } | undefined>(
       tx.objectStore(META_STORE).get('custom-categories')
+    ),
+    idbRequest<{ key: string; value: string[] } | undefined>(
+      tx.objectStore(META_STORE).get('hidden-default-categories')
     ),
   ]);
 
@@ -282,12 +296,43 @@ export async function loadAllLibraryRecords(): Promise<{
     ? savedCats.value.filter((c) => typeof c === 'string' && !DEFAULT_CATEGORIES.includes(c as never))
     : [];
 
-  return { slokas, audioFiles, customCategories };
+  const hiddenDefaultCategories = Array.isArray(hiddenDefaults?.value)
+    ? hiddenDefaults.value.filter((c) => typeof c === 'string')
+    : [];
+
+  return { slokas, audioFiles, customCategories, hiddenDefaultCategories };
 }
 
 export async function saveCustomCategories(categories: string[]): Promise<void> {
   await runTx([META_STORE], 'readwrite', async (tx) => {
     tx.objectStore(META_STORE).put({ key: 'custom-categories', value: categories });
+  });
+}
+
+export async function saveHiddenDefaultCategories(categories: string[]): Promise<void> {
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).put({ key: 'hidden-default-categories', value: categories });
+  });
+}
+
+export async function batchMoveSlokasToCategory(
+  updates: Array<{ id: string; category: string; categoryOrder: number }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const now = Date.now();
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    for (const u of updates) {
+      const raw = await idbRequest<Partial<SlokaEntry> | undefined>(store.get(u.id));
+      if (raw) {
+        store.put({
+          ...raw,
+          category: u.category,
+          categoryOrder: u.categoryOrder,
+          updatedAt: now,
+        });
+      }
+    }
   });
 }
 
@@ -409,6 +454,7 @@ export async function createSlokaWithAudio(input: {
   meaning?: string;
   notes?: string;
   queueOrder?: number;
+  categoryOrder?: number;
 }): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary }> {
   const probe = await probeAndDecodeAudio(input.file);
   if (!probe.supported) {
@@ -459,6 +505,7 @@ export async function createSlokaWithAudio(input: {
     lastPositionSec: 0,
     bookmarks: [],
     queueOrder: input.queueOrder ?? 0,
+    categoryOrder: input.categoryOrder,
     createdAt: now,
     updatedAt: now,
   };
@@ -469,6 +516,90 @@ export async function createSlokaWithAudio(input: {
   });
 
   return { sloka: slokaRecord, audio: toAudioSummary(audioRecord) };
+}
+
+/**
+ * Stores one audio blob in IndexedDB and creates a sloka entry in every requested
+ * category referencing that shared audioId, avoiding duplicate storage usage.
+ */
+export async function createSlokaEntriesSharingAudio(input: {
+  file: File;
+  title: string;
+  categories: SlokaCategory[];
+  source?: string;
+  notes?: string;
+  baseQueueOrder: number;
+  categoryOrderByCategory: Record<string, number>;
+}): Promise<{ slokas: SlokaEntry[]; audio: AudioFileSummary }> {
+  const uniqueCategories = Array.from(
+    new Set(input.categories.map((c) => c.trim()).filter(Boolean))
+  );
+  if (uniqueCategories.length === 0) {
+    throw new Error('Select at least one category.');
+  }
+
+  const probe = await probeAndDecodeAudio(input.file);
+  if (!probe.supported) {
+    throw new Error(
+      probe.errorMessage ??
+        `"${input.file.name}" uses an unsupported codec. Please convert to MP3, M4A, or WAV.`
+    );
+  }
+
+  const now = Date.now();
+  const uid = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const audioId = `audio-${uid}`;
+  const resolvedTitle = (input.title.trim() || cleanTitleFromFilename(input.file.name)).slice(0, 120);
+  const mimeType = input.file.type || guessMimeFromFilename(input.file.name);
+  const formatLabel = getAudioFormatLabel(input.file.name, mimeType);
+
+  const audioRecord: AudioFileRecord = {
+    id: audioId,
+    title: resolvedTitle,
+    originalName: input.file.name,
+    mimeType,
+    formatLabel,
+    sizeBytes: input.file.size,
+    durationSec: probe.durationSec,
+    peaks: probe.peaks,
+    blob: input.file,
+    isSeeded: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const slokaRecords: SlokaEntry[] = uniqueCategories.map((cat, idx) => ({
+    id: `sloka-${uid}-${idx}`,
+    title: resolvedTitle,
+    category: cat,
+    tags: [],
+    telugu: '',
+    sanskrit: '',
+    transliteration: '',
+    meaning: '',
+    source: input.source?.trim() || `Extracted ${formatLabel} audio`,
+    notes: input.notes?.trim() ?? '',
+    audioId,
+    favorite: false,
+    learningStatus: 'New',
+    playCount: 0,
+    lastPositionSec: 0,
+    bookmarks: [],
+    queueOrder: input.baseQueueOrder + idx,
+    categoryOrder: input.categoryOrderByCategory[cat] ?? 0,
+    createdAt: now + idx,
+    updatedAt: now + idx,
+  }));
+
+  await runTx([AUDIO_STORE, SLOKA_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(AUDIO_STORE).put(audioRecord);
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    for (const rec of slokaRecords) {
+      slokaStore.put(rec);
+    }
+  });
+
+  return { slokas: slokaRecords, audio: toAudioSummary(audioRecord) };
 }
 
 export async function updateSlokaRecord(
@@ -491,6 +622,16 @@ export async function updateSlokaRecord(
       | 'lastPositionSec'
       | 'bookmarks'
       | 'queueOrder'
+      | 'categoryOrder'
+      | 'audioId'
+      | 'driveFileId'
+      | 'driveFileName'
+      | 'driveSyncedAt'
+      | 'cloudOnly'
+      | 'cachedDurationSec'
+      | 'cachedSizeBytes'
+      | 'cachedFormatLabel'
+      | 'cachedOriginalName'
     >
   >
 ): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary | null }> {
@@ -535,6 +676,261 @@ export async function persistQueueOrder(orderedIds: string[]): Promise<void> {
   });
 }
 
+export async function persistCategoryOrder(
+  updates: Array<{ id: string; categoryOrder: number }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    for (const u of updates) {
+      const raw = await idbRequest<Partial<SlokaEntry> | undefined>(store.get(u.id));
+      if (raw) {
+        store.put({ ...raw, categoryOrder: u.categoryOrder });
+      }
+    }
+  });
+}
+
+export async function offloadLocalAudioKeepDriveRef(
+  slokaId: string,
+  driveInfo: {
+    driveFileId: string;
+    driveFileName: string;
+    driveSyncedAt: number;
+    cachedDurationSec?: number;
+    cachedSizeBytes?: number;
+    cachedFormatLabel?: string;
+    cachedOriginalName?: string;
+  }
+): Promise<{ sloka: SlokaEntry; deletedAudioId: string | null; freedBytes: number }> {
+  let updatedSloka!: SlokaEntry;
+  let deletedAudioId: string | null = null;
+  let freedBytes = 0;
+
+  await runTx([SLOKA_STORE, AUDIO_STORE], 'readwrite', async (tx) => {
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    const audioStore = tx.objectStore(AUDIO_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(slokaId));
+    if (!raw) throw new Error('Sloka not found.');
+
+    const existing = normalizeSloka(raw, 0);
+    deletedAudioId = existing.audioId ?? null;
+
+    let cachedDurationSec = driveInfo.cachedDurationSec ?? existing.cachedDurationSec;
+    let cachedSizeBytes = driveInfo.cachedSizeBytes ?? existing.cachedSizeBytes;
+    let cachedFormatLabel = driveInfo.cachedFormatLabel ?? existing.cachedFormatLabel;
+    let cachedOriginalName = driveInfo.cachedOriginalName ?? existing.cachedOriginalName;
+
+    if (deletedAudioId) {
+      const audioRec = await idbRequest<AudioFileRecord | undefined>(audioStore.get(deletedAudioId));
+      if (audioRec) {
+        cachedDurationSec = audioRec.durationSec || cachedDurationSec;
+        cachedSizeBytes = audioRec.sizeBytes || audioRec.blob.size || cachedSizeBytes;
+        cachedFormatLabel = audioRec.formatLabel || cachedFormatLabel;
+        cachedOriginalName = audioRec.originalName || cachedOriginalName;
+      }
+      const allSlokas = await idbRequest<Array<Partial<SlokaEntry>>>(slokaStore.getAll());
+      const stillReferenced = allSlokas.some(
+        (s) => s.id !== slokaId && s.audioId === deletedAudioId
+      );
+      if (stillReferenced) {
+        deletedAudioId = null;
+      } else {
+        freedBytes = audioRec ? audioRec.sizeBytes || audioRec.blob.size || 0 : 0;
+        audioStore.delete(deletedAudioId);
+      }
+    }
+
+    updatedSloka = {
+      ...existing,
+      audioId: null,
+      cloudOnly: true,
+      driveFileId: driveInfo.driveFileId,
+      driveFileName: driveInfo.driveFileName,
+      driveSyncedAt: driveInfo.driveSyncedAt,
+      cachedDurationSec,
+      cachedSizeBytes,
+      cachedFormatLabel,
+      cachedOriginalName,
+      updatedAt: Date.now(),
+    };
+    slokaStore.put(updatedSloka);
+  });
+
+  return { sloka: updatedSloka, deletedAudioId, freedBytes };
+}
+
+export async function restoreAudioBlobForSloka(
+  slokaId: string,
+  blob: Blob,
+  meta: {
+    fileName: string;
+    mimeType?: string;
+    driveFileId: string;
+    driveFileName: string;
+    fallbackDurationSec?: number;
+  }
+): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary }> {
+  const mimeType = meta.mimeType || blob.type || guessMimeFromFilename(meta.fileName);
+  const file = new File([blob], meta.fileName, { type: mimeType });
+  const probe = await probeAndDecodeAudio(file);
+  const durationSec =
+    probe.supported && probe.durationSec > 0
+      ? probe.durationSec
+      : meta.fallbackDurationSec ?? 0;
+  const peaks =
+    probe.supported && probe.peaks.length > 0
+      ? probe.peaks
+      : generateFallbackPeaks(`${meta.fileName}-${file.size}`, 72);
+
+  const now = Date.now();
+  const audioId = `audio-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const formatLabel = getAudioFormatLabel(meta.fileName, mimeType);
+
+  let updatedSloka!: SlokaEntry;
+  let audioRecord!: AudioFileRecord;
+
+  await runTx([AUDIO_STORE, SLOKA_STORE], 'readwrite', async (tx) => {
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    const audioStore = tx.objectStore(AUDIO_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(slokaId));
+    if (!raw) throw new Error('Sloka not found.');
+    const existing = normalizeSloka(raw, 0);
+
+    audioRecord = {
+      id: audioId,
+      title: existing.title,
+      originalName: meta.fileName,
+      mimeType,
+      formatLabel,
+      sizeBytes: file.size,
+      durationSec,
+      peaks,
+      blob: file,
+      isSeeded: false,
+      createdAt: existing.createdAt,
+      updatedAt: now,
+    };
+
+    updatedSloka = {
+      ...existing,
+      audioId,
+      cloudOnly: false,
+      driveFileId: meta.driveFileId,
+      driveFileName: meta.driveFileName,
+      driveSyncedAt: now,
+      cachedDurationSec: durationSec || existing.cachedDurationSec,
+      cachedSizeBytes: file.size || existing.cachedSizeBytes,
+      cachedFormatLabel: formatLabel,
+      cachedOriginalName: meta.fileName,
+      updatedAt: now,
+    };
+
+    audioStore.put(audioRecord);
+    slokaStore.put(updatedSloka);
+  });
+
+  return { sloka: updatedSloka, audio: toAudioSummary(audioRecord) };
+}
+
+export async function importNewSlokaFromDrive(
+  blob: Blob,
+  meta: {
+    id?: string;
+    title: string;
+    category: SlokaCategory;
+    fileName: string;
+    mimeType?: string;
+    driveFileId: string;
+    driveFileName: string;
+    tags?: string[];
+    telugu?: string;
+    sanskrit?: string;
+    transliteration?: string;
+    meaning?: string;
+    notes?: string;
+    favorite?: boolean;
+    learningStatus?: LearningStatus;
+    playCount?: number;
+    bookmarks?: SlokaBookmark[];
+    queueOrder: number;
+    categoryOrder: number;
+    fallbackDurationSec?: number;
+  }
+): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary }> {
+  const mimeType = meta.mimeType || blob.type || guessMimeFromFilename(meta.fileName);
+  const file = new File([blob], meta.fileName, { type: mimeType });
+  const probe = await probeAndDecodeAudio(file);
+  const durationSec =
+    probe.supported && probe.durationSec > 0
+      ? probe.durationSec
+      : meta.fallbackDurationSec ?? 0;
+  const peaks =
+    probe.supported && probe.peaks.length > 0
+      ? probe.peaks
+      : generateFallbackPeaks(`${meta.fileName}-${file.size}`, 72);
+
+  const now = Date.now();
+  const uid = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const audioId = `audio-${uid}`;
+  const slokaId = meta.id || `sloka-${uid}`;
+  const formatLabel = getAudioFormatLabel(meta.fileName, mimeType);
+  const title = (meta.title.trim() || cleanTitleFromFilename(meta.fileName)).slice(0, 120);
+
+  const audioRecord: AudioFileRecord = {
+    id: audioId,
+    title,
+    originalName: meta.fileName,
+    mimeType,
+    formatLabel,
+    sizeBytes: file.size,
+    durationSec,
+    peaks,
+    blob: file,
+    isSeeded: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const slokaRecord: SlokaEntry = {
+    id: slokaId,
+    title,
+    category: meta.category || 'Daily Chants',
+    tags: meta.tags ?? [],
+    telugu: meta.telugu ?? '',
+    sanskrit: meta.sanskrit ?? '',
+    transliteration: meta.transliteration ?? '',
+    meaning: meta.meaning ?? '',
+    source: 'Restored from Google Drive',
+    notes: meta.notes ?? '',
+    audioId,
+    favorite: Boolean(meta.favorite),
+    learningStatus: meta.learningStatus ?? 'New',
+    playCount: meta.playCount ?? 0,
+    lastPositionSec: 0,
+    bookmarks: meta.bookmarks ?? [],
+    queueOrder: meta.queueOrder,
+    categoryOrder: meta.categoryOrder,
+    driveFileId: meta.driveFileId,
+    driveFileName: meta.driveFileName,
+    driveSyncedAt: now,
+    cloudOnly: false,
+    cachedDurationSec: durationSec,
+    cachedSizeBytes: file.size,
+    cachedFormatLabel: formatLabel,
+    cachedOriginalName: meta.fileName,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await runTx([AUDIO_STORE, SLOKA_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(AUDIO_STORE).put(audioRecord);
+    tx.objectStore(SLOKA_STORE).put(slokaRecord);
+  });
+
+  return { sloka: slokaRecord, audio: toAudioSummary(audioRecord) };
+}
+
 export async function deleteSlokaAndAudio(
   slokaId: string
 ): Promise<{ deletedAudioId: string | null; freedBytes: number }> {
@@ -550,9 +946,17 @@ export async function deleteSlokaAndAudio(
     deletedAudioId = raw.audioId ?? null;
     slokaStore.delete(slokaId);
     if (deletedAudioId) {
-      const audioRec = await idbRequest<AudioFileRecord | undefined>(audioStore.get(deletedAudioId));
-      if (audioRec) freedBytes = audioRec.sizeBytes || audioRec.blob.size || 0;
-      audioStore.delete(deletedAudioId);
+      const remainingSlokas = await idbRequest<Array<Partial<SlokaEntry>>>(slokaStore.getAll());
+      const stillReferenced = remainingSlokas.some(
+        (s) => s.id !== slokaId && s.audioId === deletedAudioId
+      );
+      if (stillReferenced) {
+        deletedAudioId = null;
+      } else {
+        const audioRec = await idbRequest<AudioFileRecord | undefined>(audioStore.get(deletedAudioId));
+        if (audioRec) freedBytes = audioRec.sizeBytes || audioRec.blob.size || 0;
+        audioStore.delete(deletedAudioId);
+      }
     }
   });
 
