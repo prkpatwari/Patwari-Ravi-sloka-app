@@ -1,0 +1,6 @@
+{
+  "name": "Patwari Ravi Sloka Player",
+  "description": "Sacred sloka listing, Sanskrit learning studio, and local audio player with multi-format uploads, sound management, equalizer, tanpura drone, and in-app audio storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

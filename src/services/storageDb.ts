@@ -1,0 +1,712 @@
+import type {
+  AudioFileRecord,
+  AudioFileSummary,
+  LearningStatus,
+  SlokaBookmark,
+  SlokaCategory,
+  SlokaEntry,
+  StorageUsageInfo,
+} from '../types/sloka';
+import {
+  cleanTitleFromFilename,
+  computeWaveformPeaks,
+  DEFAULT_CATEGORIES,
+  generateFallbackPeaks,
+  getAudioFormatLabel,
+} from '../utils/audioUtils';
+import { synthesizeMeditativeWavBlob } from '../utils/seedAudio';
+import { SEED_SLOKAS } from '../utils/seedData';
+
+const DB_NAME = 'patwari-ravi-sloka-db';
+const DB_VERSION = 2;
+const SLOKA_STORE = 'slokas';
+const AUDIO_STORE = 'audioFiles';
+const META_STORE = 'meta';
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDatabase(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SLOKA_STORE)) {
+        db.createObjectStore(SLOKA_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(AUDIO_STORE)) {
+        db.createObjectStore(AUDIO_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(META_STORE)) {
+        db.createObjectStore(META_STORE, { keyPath: 'key' });
+      }
+    };
+
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error ?? new Error('Unable to open IndexedDB storage.'));
+    };
+  });
+
+  return dbPromise;
+}
+
+function idbRequest<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed.'));
+  });
+}
+
+function runTx<T>(
+  stores: string[],
+  mode: IDBTransactionMode,
+  executor: (tx: IDBTransaction) => Promise<T> | T
+): Promise<T> {
+  return openDatabase().then(
+    (db) =>
+      new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(stores, mode);
+        let resultValue: T;
+        let settled = false;
+
+        tx.oncomplete = () => {
+          if (!settled) {
+            settled = true;
+            resolve(resultValue);
+          }
+        };
+        tx.onerror = () => {
+          if (!settled) {
+            settled = true;
+            reject(tx.error ?? new Error('IndexedDB transaction failed.'));
+          }
+        };
+        tx.onabort = () => {
+          if (!settled) {
+            settled = true;
+            reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
+          }
+        };
+
+        Promise.resolve(executor(tx))
+          .then((val) => {
+            resultValue = val;
+          })
+          .catch((err) => {
+            if (!settled) {
+              settled = true;
+              try {
+                tx.abort();
+              } catch {
+                // ignore
+              }
+              reject(err);
+            }
+          });
+      })
+  );
+}
+
+function normalizeSloka(raw: Partial<SlokaEntry> & { practiceCount?: number; mastered?: boolean }, index: number): SlokaEntry {
+  const legacyCategoryMap: Record<string, string> = {
+    Vedic: 'Daily Chants',
+    Gita: 'Bhagavad Gita',
+    Mantra: 'Mantras',
+    Upanishad: 'Daily Chants',
+    Uploaded: 'Daily Chants',
+  };
+  const rawCategory = raw.category ?? 'Daily Chants';
+  const mappedCategory = legacyCategoryMap[rawCategory] ?? rawCategory;
+
+  const learningStatus: LearningStatus = raw.learningStatus
+    ? raw.learningStatus
+    : raw.mastered
+    ? 'Memorized'
+    : (raw.playCount ?? raw.practiceCount ?? 0) > 0
+    ? 'Practicing'
+    : 'New';
+
+  return {
+    id: raw.id ?? `sloka-recovered-${index}`,
+    title: raw.title?.trim() || 'Untitled Sloka',
+    category: mappedCategory,
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
+    telugu: typeof raw.telugu === 'string' ? raw.telugu : '',
+    sanskrit: typeof raw.sanskrit === 'string' ? raw.sanskrit : '',
+    transliteration: typeof raw.transliteration === 'string' ? raw.transliteration : '',
+    meaning: typeof raw.meaning === 'string' ? raw.meaning : '',
+    source: typeof raw.source === 'string' ? raw.source : '',
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    audioId: raw.audioId ?? null,
+    favorite: Boolean(raw.favorite),
+    learningStatus,
+    playCount: Number.isFinite(raw.playCount)
+      ? Number(raw.playCount)
+      : Number.isFinite(raw.practiceCount)
+      ? Number(raw.practiceCount)
+      : 0,
+    lastPositionSec: Number.isFinite(raw.lastPositionSec) ? Number(raw.lastPositionSec) : 0,
+    bookmarks: Array.isArray(raw.bookmarks) ? raw.bookmarks : [],
+    queueOrder: Number.isFinite(raw.queueOrder) ? Number(raw.queueOrder) : index,
+    createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
+    updatedAt: Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt) : Date.now(),
+  };
+}
+
+function toAudioSummary(record: AudioFileRecord): AudioFileSummary {
+  return {
+    id: record.id,
+    title: record.title,
+    originalName: record.originalName,
+    mimeType: record.mimeType,
+    formatLabel: record.formatLabel,
+    sizeBytes: record.sizeBytes,
+    durationSec: record.durationSec,
+    peaks: Array.isArray(record.peaks) && record.peaks.length > 0 ? record.peaks : generateFallbackPeaks(record.id, 72),
+    isSeeded: Boolean(record.isSeeded),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export async function initializeAndLoadLibrary(): Promise<{
+  slokas: SlokaEntry[];
+  audioFiles: AudioFileSummary[];
+  customCategories: string[];
+}> {
+  const db = await openDatabase();
+  const metaTx = db.transaction(META_STORE, 'readonly');
+  const seededFlag = await idbRequest<{ key: string; value: boolean } | undefined>(
+    metaTx.objectStore(META_STORE).get('seeded-v2')
+  );
+
+  // Also check if v1 already seeded or if store is empty
+  const existingTx = db.transaction(SLOKA_STORE, 'readonly');
+  const existingCount = await idbRequest<number>(existingTx.objectStore(SLOKA_STORE).count());
+
+  if (!seededFlag && existingCount === 0) {
+    const now = Date.now();
+    const seedAudioRecords: AudioFileRecord[] = [];
+    const seedSlokaRecords: SlokaEntry[] = [];
+
+    SEED_SLOKAS.forEach((spec, idx) => {
+      const synth = synthesizeMeditativeWavBlob(spec.rootFreq, spec.durationSec, spec.pattern);
+      const createdAt = now - (SEED_SLOKAS.length - idx) * 60_000;
+
+      seedAudioRecords.push({
+        id: spec.audioId,
+        title: spec.title,
+        originalName: spec.fileName,
+        mimeType: 'audio/wav',
+        formatLabel: 'WAV',
+        sizeBytes: synth.blob.size,
+        durationSec: synth.durationSec,
+        peaks: synth.peaks,
+        blob: synth.blob,
+        isSeeded: true,
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      seedSlokaRecords.push({
+        id: spec.id,
+        title: spec.title,
+        category: spec.category,
+        tags: spec.tags,
+        telugu: spec.telugu,
+        sanskrit: spec.sanskrit,
+        transliteration: spec.transliteration,
+        meaning: spec.meaning,
+        source: spec.source,
+        notes: spec.notes,
+        audioId: spec.audioId,
+        favorite: spec.favorite,
+        learningStatus: spec.learningStatus,
+        playCount: spec.playCount,
+        lastPositionSec: 0,
+        bookmarks: spec.bookmarks.map((b) => ({ ...b, createdAt })),
+        queueOrder: idx,
+        createdAt,
+        updatedAt: createdAt,
+      });
+    });
+
+    await runTx([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readwrite', async (tx) => {
+      const audioStore = tx.objectStore(AUDIO_STORE);
+      const slokaStore = tx.objectStore(SLOKA_STORE);
+      const metaStore = tx.objectStore(META_STORE);
+
+      for (const a of seedAudioRecords) audioStore.put(a);
+      for (const s of seedSlokaRecords) slokaStore.put(s);
+      metaStore.put({ key: 'seeded-v2', value: true });
+    });
+  } else if (!seededFlag) {
+    await runTx([META_STORE], 'readwrite', async (tx) => {
+      tx.objectStore(META_STORE).put({ key: 'seeded-v2', value: true });
+    });
+  }
+
+  return loadAllLibraryRecords();
+}
+
+export async function loadAllLibraryRecords(): Promise<{
+  slokas: SlokaEntry[];
+  audioFiles: AudioFileSummary[];
+  customCategories: string[];
+}> {
+  const db = await openDatabase();
+  const tx = db.transaction([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readonly');
+  const [rawSlokas, rawAudio, savedCats] = await Promise.all([
+    idbRequest<Array<Partial<SlokaEntry>>>(tx.objectStore(SLOKA_STORE).getAll()),
+    idbRequest<AudioFileRecord[]>(tx.objectStore(AUDIO_STORE).getAll()),
+    idbRequest<{ key: string; value: string[] } | undefined>(
+      tx.objectStore(META_STORE).get('custom-categories')
+    ),
+  ]);
+
+  const slokas = rawSlokas
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry, idx) => normalizeSloka(entry, idx))
+    .sort((a, b) => b.createdAt - a.createdAt);
+
+  const audioFiles = rawAudio
+    .filter((rec) => rec && typeof rec === 'object' && rec.blob instanceof Blob)
+    .map(toAudioSummary)
+    .sort((a, b) => b.createdAt - a.createdAt);
+
+  const customCategories = Array.isArray(savedCats?.value)
+    ? savedCats.value.filter((c) => typeof c === 'string' && !DEFAULT_CATEGORIES.includes(c as never))
+    : [];
+
+  return { slokas, audioFiles, customCategories };
+}
+
+export async function saveCustomCategories(categories: string[]): Promise<void> {
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).put({ key: 'custom-categories', value: categories });
+  });
+}
+
+export async function getStorageUsageEstimate(blobBytesFallback: number): Promise<StorageUsageInfo> {
+  if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+    try {
+      const est = await navigator.storage.estimate();
+      return {
+        blobBytes: blobBytesFallback,
+        estimateUsageBytes: Number.isFinite(est.usage) ? (est.usage as number) : null,
+        estimateQuotaBytes: Number.isFinite(est.quota) ? (est.quota as number) : null,
+      };
+    } catch {
+      // fall through
+    }
+  }
+  return {
+    blobBytes: blobBytesFallback,
+    estimateUsageBytes: null,
+    estimateQuotaBytes: null,
+  };
+}
+
+export async function getAudioBlob(audioId: string): Promise<AudioFileRecord | undefined> {
+  const db = await openDatabase();
+  const tx = db.transaction(AUDIO_STORE, 'readonly');
+  return idbRequest<AudioFileRecord | undefined>(tx.objectStore(AUDIO_STORE).get(audioId));
+}
+
+export interface DecodedAudioProbe {
+  supported: boolean;
+  durationSec: number;
+  peaks: number[];
+  errorMessage?: string;
+}
+
+export async function probeAndDecodeAudio(file: File): Promise<DecodedAudioProbe> {
+  // Primary check: Web Audio API decodeAudioData
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      try {
+        const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+        const channel = audioBuffer.getChannelData(0);
+        const peaks = computeWaveformPeaks(channel, 72);
+        const durationSec = Number.isFinite(audioBuffer.duration) ? audioBuffer.duration : 0;
+        await ctx.close();
+        if (durationSec > 0) {
+          return { supported: true, durationSec, peaks };
+        }
+      } catch {
+        try {
+          await ctx.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // Fall through to HTMLAudioElement probe
+  }
+
+  // Fallback check: HTMLAudioElement metadata load
+  const fallback = await new Promise<{ ok: boolean; durationSec: number }>((resolve) => {
+    const url = URL.createObjectURL(file);
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    const cleanup = () => {
+      audio.src = '';
+      URL.revokeObjectURL(url);
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve({ ok: false, durationSec: 0 });
+    }, 4500);
+
+    audio.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      cleanup();
+      resolve({ ok: dur > 0, durationSec: dur });
+    };
+    audio.onerror = () => {
+      window.clearTimeout(timer);
+      cleanup();
+      resolve({ ok: false, durationSec: 0 });
+    };
+    audio.src = url;
+  });
+
+  if (!fallback.ok) {
+    return {
+      supported: false,
+      durationSec: 0,
+      peaks: [],
+      errorMessage: `"${file.name}" could not be decoded in this browser. Try converting it to MP3, M4A, or WAV.`,
+    };
+  }
+
+  return {
+    supported: true,
+    durationSec: fallback.durationSec,
+    peaks: generateFallbackPeaks(`${file.name}-${file.size}`, 72),
+  };
+}
+
+export async function createSlokaWithAudio(input: {
+  file: File;
+  title?: string;
+  category?: SlokaCategory;
+  tags?: string[];
+  telugu?: string;
+  sanskrit?: string;
+  transliteration?: string;
+  meaning?: string;
+  notes?: string;
+  queueOrder?: number;
+}): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary }> {
+  const probe = await probeAndDecodeAudio(input.file);
+  if (!probe.supported) {
+    throw new Error(
+      probe.errorMessage ??
+        `"${input.file.name}" uses an unsupported codec. Please convert to MP3, M4A, or WAV.`
+    );
+  }
+
+  const now = Date.now();
+  const uid = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const audioId = `audio-${uid}`;
+  const slokaId = `sloka-${uid}`;
+  const resolvedTitle = (input.title?.trim() || cleanTitleFromFilename(input.file.name)).slice(0, 120);
+  const mimeType = input.file.type || guessMimeFromFilename(input.file.name);
+  const formatLabel = getAudioFormatLabel(input.file.name, mimeType);
+
+  const audioRecord: AudioFileRecord = {
+    id: audioId,
+    title: resolvedTitle,
+    originalName: input.file.name,
+    mimeType,
+    formatLabel,
+    sizeBytes: input.file.size,
+    durationSec: probe.durationSec,
+    peaks: probe.peaks,
+    blob: input.file,
+    isSeeded: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const slokaRecord: SlokaEntry = {
+    id: slokaId,
+    title: resolvedTitle,
+    category: input.category ?? 'Daily Chants',
+    tags: input.tags ?? [],
+    telugu: input.telugu?.trim() ?? '',
+    sanskrit: input.sanskrit?.trim() ?? '',
+    transliteration: input.transliteration?.trim() ?? '',
+    meaning: input.meaning?.trim() ?? '',
+    source: `Uploaded ${formatLabel} audio`,
+    notes: input.notes?.trim() ?? '',
+    audioId,
+    favorite: false,
+    learningStatus: 'New',
+    playCount: 0,
+    lastPositionSec: 0,
+    bookmarks: [],
+    queueOrder: input.queueOrder ?? 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await runTx([AUDIO_STORE, SLOKA_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(AUDIO_STORE).put(audioRecord);
+    tx.objectStore(SLOKA_STORE).put(slokaRecord);
+  });
+
+  return { sloka: slokaRecord, audio: toAudioSummary(audioRecord) };
+}
+
+export async function updateSlokaRecord(
+  slokaId: string,
+  patch: Partial<
+    Pick<
+      SlokaEntry,
+      | 'title'
+      | 'category'
+      | 'tags'
+      | 'telugu'
+      | 'sanskrit'
+      | 'transliteration'
+      | 'meaning'
+      | 'source'
+      | 'notes'
+      | 'favorite'
+      | 'learningStatus'
+      | 'playCount'
+      | 'lastPositionSec'
+      | 'bookmarks'
+      | 'queueOrder'
+    >
+  >
+): Promise<{ sloka: SlokaEntry; audio: AudioFileSummary | null }> {
+  const now = Date.now();
+  let updatedSloka!: SlokaEntry;
+  let updatedAudio: AudioFileSummary | null = null;
+
+  await runTx([SLOKA_STORE, AUDIO_STORE], 'readwrite', async (tx) => {
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    const audioStore = tx.objectStore(AUDIO_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(slokaId));
+    if (!raw) throw new Error('Sloka not found.');
+
+    const existing = normalizeSloka(raw, 0);
+    updatedSloka = { ...existing, ...patch, updatedAt: now };
+    slokaStore.put(updatedSloka);
+
+    if (patch.title !== undefined && existing.audioId) {
+      const audioRec = await idbRequest<AudioFileRecord | undefined>(
+        audioStore.get(existing.audioId)
+      );
+      if (audioRec) {
+        const nextAudio = { ...audioRec, title: patch.title, updatedAt: now };
+        audioStore.put(nextAudio);
+        updatedAudio = toAudioSummary(nextAudio);
+      }
+    }
+  });
+
+  return { sloka: updatedSloka, audio: updatedAudio };
+}
+
+export async function persistQueueOrder(orderedIds: string[]): Promise<void> {
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    for (let i = 0; i < orderedIds.length; i++) {
+      const raw = await idbRequest<Partial<SlokaEntry> | undefined>(store.get(orderedIds[i]));
+      if (raw) {
+        store.put({ ...raw, queueOrder: i });
+      }
+    }
+  });
+}
+
+export async function deleteSlokaAndAudio(
+  slokaId: string
+): Promise<{ deletedAudioId: string | null; freedBytes: number }> {
+  let deletedAudioId: string | null = null;
+  let freedBytes = 0;
+
+  await runTx([SLOKA_STORE, AUDIO_STORE], 'readwrite', async (tx) => {
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    const audioStore = tx.objectStore(AUDIO_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(slokaId));
+    if (!raw) return;
+
+    deletedAudioId = raw.audioId ?? null;
+    slokaStore.delete(slokaId);
+    if (deletedAudioId) {
+      const audioRec = await idbRequest<AudioFileRecord | undefined>(audioStore.get(deletedAudioId));
+      if (audioRec) freedBytes = audioRec.sizeBytes || audioRec.blob.size || 0;
+      audioStore.delete(deletedAudioId);
+    }
+  });
+
+  return { deletedAudioId, freedBytes };
+}
+
+export async function addBookmarkToSloka(
+  slokaId: string,
+  label: string,
+  timeSec: number
+): Promise<SlokaEntry> {
+  const bookmark: SlokaBookmark = {
+    id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    label: label.trim() || `Verse at ${Math.floor(timeSec)}s`,
+    timeSec: Math.max(0, timeSec),
+    createdAt: Date.now(),
+  };
+
+  let next!: SlokaEntry;
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(store.get(slokaId));
+    if (!raw) throw new Error('Sloka not found.');
+    const existing = normalizeSloka(raw, 0);
+    const bookmarks = [...existing.bookmarks, bookmark].sort((a, b) => a.timeSec - b.timeSec);
+    next = { ...existing, bookmarks, updatedAt: Date.now() };
+    store.put(next);
+  });
+  return next;
+}
+
+export async function removeBookmarkFromSloka(
+  slokaId: string,
+  bookmarkId: string
+): Promise<SlokaEntry> {
+  let next!: SlokaEntry;
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    const raw = await idbRequest<Partial<SlokaEntry> | undefined>(store.get(slokaId));
+    if (!raw) throw new Error('Sloka not found.');
+    const existing = normalizeSloka(raw, 0);
+    const bookmarks = existing.bookmarks.filter((b) => b.id !== bookmarkId);
+    next = { ...existing, bookmarks, updatedAt: Date.now() };
+    store.put(next);
+  });
+  return next;
+}
+
+export async function exportAudioFile(audioId: string): Promise<void> {
+  const record = await getAudioBlob(audioId);
+  if (!record) throw new Error('Stored audio file could not be found.');
+  const url = URL.createObjectURL(record.blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = record.originalName || `${record.title}.${record.formatLabel.toLowerCase()}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+}
+
+function guessMimeFromFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.aac')) return 'audio/aac';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.opus')) return 'audio/opus';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.webm')) return 'audio/webm';
+  return 'audio/mpeg';
+}
+
+const WALLPAPER_KEY_PREFIX = 'wallpaper:';
+
+export interface StoredWallpaperRecord {
+  targetKey: string; // e.g. 'tab:library' | 'category:Devi'
+  blob: Blob;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  updatedAt: number;
+}
+
+interface MetaWallpaperEntry extends StoredWallpaperRecord {
+  key: string;
+}
+
+export async function loadAllWallpapers(): Promise<StoredWallpaperRecord[]> {
+  const db = await openDatabase();
+  const tx = db.transaction(META_STORE, 'readonly');
+  const all = await idbRequest<Array<{ key: string } & Partial<MetaWallpaperEntry>>>(
+    tx.objectStore(META_STORE).getAll()
+  );
+  return all
+    .filter(
+      (item): item is MetaWallpaperEntry =>
+        typeof item?.key === 'string' &&
+        item.key.startsWith(WALLPAPER_KEY_PREFIX) &&
+        item.blob instanceof Blob
+    )
+    .map((item) => ({
+      targetKey: item.targetKey || item.key.slice(WALLPAPER_KEY_PREFIX.length),
+      blob: item.blob,
+      fileName: item.fileName || 'wallpaper.jpg',
+      mimeType: item.mimeType || item.blob.type || 'image/jpeg',
+      sizeBytes: item.sizeBytes || item.blob.size || 0,
+      updatedAt: item.updatedAt || Date.now(),
+    }));
+}
+
+export async function saveWallpaperBlob(
+  targetKey: string,
+  file: File
+): Promise<StoredWallpaperRecord> {
+  const record: MetaWallpaperEntry = {
+    key: `${WALLPAPER_KEY_PREFIX}${targetKey}`,
+    targetKey,
+    blob: file,
+    fileName: file.name,
+    mimeType: file.type || 'image/jpeg',
+    sizeBytes: file.size,
+    updatedAt: Date.now(),
+  };
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).put(record);
+  });
+  return {
+    targetKey: record.targetKey,
+    blob: record.blob,
+    fileName: record.fileName,
+    mimeType: record.mimeType,
+    sizeBytes: record.sizeBytes,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export async function deleteWallpaperBlob(targetKey: string): Promise<void> {
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).delete(`${WALLPAPER_KEY_PREFIX}${targetKey}`);
+  });
+}
+
+export async function clearAllWallpapers(): Promise<void> {
+  const db = await openDatabase();
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(META_STORE);
+    const keys = await idbRequest<IDBValidKey[]>(store.getAllKeys());
+    for (const k of keys) {
+      if (typeof k === 'string' && k.startsWith(WALLPAPER_KEY_PREFIX)) {
+        store.delete(k);
+      }
+    }
+  });
+  void db;
+}
