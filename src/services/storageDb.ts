@@ -25,6 +25,8 @@ import {
   type LocalLibraryBackup,
   type SerializedAudioEntry,
 } from '../utils/backupFileUtils';
+import { saveAudioToDownloads, saveAudioToMusicFolder } from './deviceFileSave';
+import type { DeviceSaveResult } from '../utils/deviceSaveUtils';
 
 const DB_NAME = 'patwari-ravi-sloka-db';
 const DB_VERSION = 2;
@@ -1014,17 +1016,22 @@ export async function removeBookmarkFromSloka(
   return next;
 }
 
-export async function exportAudioFile(audioId: string): Promise<void> {
+export async function exportAudioFile(audioId: string): Promise<DeviceSaveResult> {
   const record = await getAudioBlob(audioId);
   if (!record) throw new Error('Stored audio file could not be found.');
-  const url = URL.createObjectURL(record.blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = record.originalName || `${record.title}.${record.formatLabel.toLowerCase()}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+  const fileName =
+    record.originalName || `${record.title}.${record.formatLabel.toLowerCase()}`;
+  return saveAudioToDownloads(record.blob, fileName);
+}
+
+export async function exportAudioFileToMusicFolder(
+  audioId: string
+): Promise<DeviceSaveResult> {
+  const record = await getAudioBlob(audioId);
+  if (!record) throw new Error('Stored audio file could not be found.');
+  const fileName =
+    record.originalName || `${record.title}.${record.formatLabel.toLowerCase()}`;
+  return saveAudioToMusicFolder(record.blob, fileName, { interactivePicker: true });
 }
 
 function guessMimeFromFilename(filename: string): string {
@@ -1279,35 +1286,4 @@ export async function importLibraryFromBackupJson(rawText: string): Promise<{
   });
 
   return { restoredTracks, restoredAudioFiles, skippedExisting };
-}
-
-const VEDIC_LESSONS_META_KEY = 'vedic-guru-lessons-v1';
-
-export interface StoredVedicLessonRecord {
-  id: string;
-  title: string;
-  subtitle: string;
-  sourceType: 'builtin' | 'pdf' | 'txt' | 'pasted' | 'photo';
-  sourceScript: 'telugu' | 'devanagari' | 'english' | 'tamil' | 'kannada';
-  rawText: string;
-  fileName?: string;
-  createdAt: number;
-}
-
-export async function loadVedicLessons(): Promise<StoredVedicLessonRecord[]> {
-  const db = await openDatabase();
-  const tx = db.transaction(META_STORE, 'readonly');
-  const rec = await idbRequest<{ key: string; value: StoredVedicLessonRecord[] } | undefined>(
-    tx.objectStore(META_STORE).get(VEDIC_LESSONS_META_KEY)
-  );
-  if (!Array.isArray(rec?.value)) return [];
-  return rec.value.filter(
-    (item) => item && typeof item.id === 'string' && typeof item.rawText === 'string'
-  );
-}
-
-export async function saveVedicLessons(lessons: StoredVedicLessonRecord[]): Promise<void> {
-  await runTx([META_STORE], 'readwrite', async (tx) => {
-    tx.objectStore(META_STORE).put({ key: VEDIC_LESSONS_META_KEY, value: lessons });
-  });
 }

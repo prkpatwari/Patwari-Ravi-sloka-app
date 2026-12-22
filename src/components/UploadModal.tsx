@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import { FileAudio, Trash2, Upload, X } from 'lucide-react';
+import { FileAudio, FolderCheck, Music, Trash2, Upload, X } from 'lucide-react';
+import {
+  connectMusicFolder,
+  disconnectMusicFolder,
+  getConnectedMusicFolderName,
+  supportsDirectoryPicker,
+} from '../services/deviceFileSave';
 import type { SlokaCategory, UploadDraft } from '../types/sloka';
 import {
   cleanTitleFromFilename,
@@ -19,7 +25,8 @@ interface UploadModalProps {
   defaultCategory?: SlokaCategory;
   onClose: () => void;
   onUploadFiles: (
-    items: Array<{ file: File; title: string; category: SlokaCategory }>
+    items: Array<{ file: File; title: string; category: SlokaCategory }>,
+    options?: { saveToMusicFolder?: boolean }
   ) => Promise<Array<{ fileName: string; error: string }>>;
 }
 
@@ -35,11 +42,20 @@ export function UploadModal({
   const [isDragging, setIsDragging] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [saveToMusicFolder, setSaveToMusicFolder] = useState(true);
+  const [musicFolderName, setMusicFolderName] = useState<string | null>(null);
+  const [musicFolderNotice, setMusicFolderNotice] = useState<string | null>(null);
+  const canLinkFolder = supportsDirectoryPicker();
 
   const allCategories =
     availableCategories && availableCategories.length > 0
       ? availableCategories
       : [...DEFAULT_CATEGORIES, ...customCategories];
+
+  useEffect(() => {
+    if (!open) return;
+    void getConnectedMusicFolderName().then(setMusicFolderName);
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -113,7 +129,8 @@ export function UploadModal({
     setSubmitting(true);
     try {
       const failures = await onUploadFiles(
-        validated.map((d) => ({ file: d.file, title: d.title, category: d.category }))
+        validated.map((d) => ({ file: d.file, title: d.title, category: d.category })),
+        { saveToMusicFolder }
       );
       if (failures.length === 0) {
         onClose();
@@ -280,6 +297,79 @@ export function UploadModal({
               ))}
             </ul>
           )}
+
+          {/* Device Music Folder Copy Option */}
+          <div className="rounded-xl border border-line bg-subtle p-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-ink">
+                <input
+                  type="checkbox"
+                  data-testid="upload-save-music-folder"
+                  checked={saveToMusicFolder}
+                  onChange={(e) => setSaveToMusicFolder(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded accent-[var(--accent-saffron)]"
+                />
+                <span>
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <Music className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                    Save uploaded audio to &ldquo;Slokas&rdquo; folder (Music/Slokas)
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-relaxed text-muted">
+                    {musicFolderName
+                      ? musicFolderName.trim().toLowerCase() === 'slokas'
+                        ? `Linked to "${musicFolderName}" — every uploaded file saves straight inside this folder.`
+                        : `Linked to "${musicFolderName}" — uploads save automatically inside "${musicFolderName}/Slokas".`
+                      : canLinkFolder
+                      ? 'Connect your Music folder once so the app creates a "Slokas" subfolder and saves every uploaded file inside it.'
+                      : 'Saves a copy to your device Downloads folder (use "Save to Slokas Folder" in Library to export all uploaded files in a Slokas folder).'}
+                  </span>
+                </span>
+              </label>
+
+              {canLinkFolder && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {musicFolderName ? (
+                    <>
+                      <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                        <FolderCheck className="h-3 w-3" aria-hidden="true" />
+                        {musicFolderName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void disconnectMusicFolder().then(() => setMusicFolderName(null));
+                        }}
+                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[11px] font-medium text-muted hover:text-ink"
+                      >
+                        Unlink
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMusicFolderNotice(null);
+                        void connectMusicFolder().then((res) => {
+                          if (res.connected && res.folderName) {
+                            setMusicFolderName(res.folderName);
+                            setSaveToMusicFolder(true);
+                          } else if (res.error) {
+                            setMusicFolderNotice(res.error);
+                          }
+                        });
+                      }}
+                      className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[11px] font-semibold text-ink hover:bg-canvas"
+                    >
+                      Connect Music Folder
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            {musicFolderNotice && (
+              <p className="mt-2 text-[11px] text-muted">{musicFolderNotice}</p>
+            )}
+          </div>
 
           <div className="flex items-center justify-end gap-3 border-t border-line pt-4">
             <button

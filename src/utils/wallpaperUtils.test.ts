@@ -28,8 +28,7 @@ test('resolveActiveWallpaperKey prioritizes category wallpaper inside Library an
   assert.equal(resolveActiveWallpaperKey('library', 'Shiva', keys), 'tab:library');
   assert.equal(resolveActiveWallpaperKey('library', 'All', keys), 'tab:library');
   assert.equal(resolveActiveWallpaperKey('learn', 'Devi', keys), 'tab:learn');
-  assert.equal(resolveActiveWallpaperKey('sound', 'All', keys), null);
-  assert.equal(resolveActiveWallpaperKey('lab', 'All', keys), null);
+  assert.equal(resolveActiveWallpaperKey('learn', 'All', keys), 'tab:learn');
 });
 
 test('clampOverlayOpacity keeps readability scrim within safe bounds', () => {

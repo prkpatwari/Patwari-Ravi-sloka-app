@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, GraduationCap, Library, Power, Scissors, Sliders } from 'lucide-react';
-import { AudioLabView } from './components/AudioLabView';
+import { BookOpen, Library, Power } from 'lucide-react';
 import { BottomMiniPlayer } from './components/BottomMiniPlayer';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { ConfirmDeleteModal } from './components/ConfirmDeleteModal';
@@ -12,21 +11,23 @@ import { GoogleDriveModal } from './components/GoogleDriveModal';
 import { LearnLyricsView } from './components/LearnLyricsView';
 import { LibraryView } from './components/LibraryView';
 import { NowPlayingSheet } from './components/NowPlayingSheet';
-import { SoundStudioView } from './components/SoundStudioView';
 import { TopBar } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
-import { VedicGuruView } from './components/VedicGuruView';
 import { WallpaperModal, type WallpaperViewItem } from './components/WallpaperModal';
 import { audioEngine } from './services/audioEngine';
+import {
+  saveAllAudioFilesToSlokasFolder,
+  saveAudioToMusicFolder,
+} from './services/deviceFileSave';
 import {
   addBookmarkToSloka,
   batchMoveSlokasToCategory,
   clearAllWallpapers,
-  createSlokaEntriesSharingAudio,
   createSlokaWithAudio,
   deleteSlokaAndAudio,
   deleteWallpaperBlob,
   exportAudioFile,
+  exportAudioFileToMusicFolder,
   getAudioBlob,
   getStorageUsageEstimate,
   importNewSlokaFromDrive,
@@ -47,7 +48,6 @@ import {
 import type {
   AppTab,
   AudioFileSummary,
-  EqPresetKey,
   LearningStatus,
   LoopMode,
   SlokaCategory,
@@ -62,8 +62,6 @@ import {
   cleanTitleFromFilename,
   DEFAULT_CATEGORIES,
   DEFAULT_SOUND_SETTINGS,
-  detectMatchingEqPreset,
-  EQ_PRESETS,
   filterAndSortSlokas,
   formatFileSize,
   formatTime,
@@ -193,7 +191,7 @@ export default function App() {
   const [editingSloka, setEditingSloka] = useState<SlokaEntry | null>(null);
   const [deletingSloka, setDeletingSloka] = useState<SlokaEntry | null>(null);
   const [deletingCategory, setDeletingCategory] = useState<string | null>(null);
-  const [labPreloadSlokaId, setLabPreloadSlokaId] = useState<string | null>(null);
+  const [savingSlokasFolder, setSavingSlokasFolder] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [appExited, setAppExited] = useState(false);
   const [celebrationsOpen, setCelebrationsOpen] = useState(false);
@@ -933,11 +931,14 @@ export default function App() {
   }, [handleTogglePlay, uploadOpen, editingSloka, deletingSloka, deletingCategory, driveOpen, wallpaperOpen, exitConfirmOpen, appExited]);
 
   const handleUploadFiles = async (
-    items: Array<{ file: File; title: string; category: SlokaCategory }>
+    items: Array<{ file: File; title: string; category: SlokaCategory }>,
+    options?: { saveToMusicFolder?: boolean }
   ): Promise<Array<{ fileName: string; error: string }>> => {
     const failures: Array<{ fileName: string; error: string }> = [];
     const addedSlokas: SlokaEntry[] = [];
     const addedAudios: AudioFileSummary[] = [];
+    let savedDirectToMusic = 0;
+    let downloadedFallback = 0;
     const nextBaseOrder =
       slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
     const categoryOrderCursor = new Map<string, number>();
@@ -959,6 +960,12 @@ export default function App() {
         });
         addedSlokas.push(res.sloka);
         addedAudios.push(res.audio);
+
+        if (options?.saveToMusicFolder) {
+          const copyRes = await saveAudioToMusicFolder(item.file, item.file.name);
+          if (copyRes.status === 'saved') savedDirectToMusic += 1;
+          else if (copyRes.status === 'downloaded') downloadedFallback += 1;
+        }
       } catch (err) {
         const msg =
           err instanceof Error
@@ -975,12 +982,18 @@ export default function App() {
       setAudioFiles(nextAudio);
       setActiveSlokaId(addedSlokas[0].id);
       void refreshStorage(nextAudio);
-      showToast(
+
+      const baseMsg =
         addedSlokas.length === 1
           ? `Uploaded "${addedSlokas[0].title}"`
-          : `Uploaded ${addedSlokas.length} audio files`,
-        'success'
-      );
+          : `Uploaded ${addedSlokas.length} audio files`;
+      const copyNote =
+        savedDirectToMusic > 0
+          ? ` · saved to "Slokas" folder`
+          : downloadedFallback > 0
+          ? ` · copy saved to Downloads (use "Save to Slokas Folder" to bundle all)`
+          : '';
+      showToast(`${baseMsg}${copyNote}`, 'success');
     }
 
     return failures;
@@ -1036,42 +1049,38 @@ export default function App() {
     }
   };
 
-  const handleSaveTrimmedToAllCategories = async (item: {
-    file: File;
-    title: string;
-    source?: string;
-  }) => {
-    const targetCategories =
-      availableCategories.length > 0 ? availableCategories : DEFAULT_CATEGORIES;
-    const baseQueueOrder = slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
-    const categoryOrderByCategory: Record<string, number> = {};
-    for (const cat of targetCategories) {
-      categoryOrderByCategory[cat] = getNextCategoryOrder(slokas, cat);
-    }
-
+  const handleSaveAllToSlokasFolder = async () => {
+    setSavingSlokasFolder(true);
     try {
-      const res = await createSlokaEntriesSharingAudio({
-        file: item.file,
-        title: item.title,
-        categories: targetCategories,
-        source: item.source,
-        baseQueueOrder,
-        categoryOrderByCategory,
-      });
-      const nextAudio = [...audioFiles, res.audio];
-      setSlokas((prev) => [...prev, ...res.slokas]);
-      setAudioFiles(nextAudio);
-      if (res.slokas[0]) setActiveSlokaId(res.slokas[0].id);
-      void refreshStorage(nextAudio);
+      const uploadedSummaries = audioFiles.filter((a) => !a.isSeeded);
+      const targets = uploadedSummaries.length > 0 ? uploadedSummaries : audioFiles;
+      if (targets.length === 0) {
+        showToast('No audio files stored yet. Upload audio first.', 'info');
+        return;
+      }
+
+      const fileItems: Array<{ blob: Blob; fileName: string }> = [];
+      for (const summary of targets) {
+        const rec = await getAudioBlob(summary.id);
+        if (!rec?.blob) continue;
+        fileItems.push({
+          blob: rec.blob,
+          fileName: rec.originalName || `${rec.title}.${rec.formatLabel.toLowerCase()}`,
+        });
+      }
+
+      const result = await saveAllAudioFilesToSlokasFolder(fileItems);
       showToast(
-        `Saved "${res.audio.title}" to all ${res.slokas.length} categories (1 shared audio file)`,
-        'success'
+        result.message,
+        result.status === 'cancelled' || result.status === 'empty' ? 'info' : 'success'
       );
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : 'Could not save extracted audio.',
+        err instanceof Error ? err.message : 'Could not create Slokas folder.',
         'error'
       );
+    } finally {
+      setSavingSlokasFolder(false);
     }
   };
 
@@ -1177,18 +1186,6 @@ export default function App() {
     const { sloka } = await updateSlokaRecord(slokaId, patch);
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
     showToast(`Moved "${sloka.title}" to ${targetCategory}`, 'success');
-  };
-
-  const handleSendToAudioLab = (slokaId: string) => {
-    const target = slokas.find((s) => s.id === slokaId);
-    if (!target) return;
-    if (!target.audioId) {
-      showToast('Restore this file from Google Drive first to open it in Audio Lab.', 'warning');
-      return;
-    }
-    setLabPreloadSlokaId(slokaId);
-    setActiveTab('lab');
-    showToast(`Loaded "${target.title}" in Audio Lab`, 'info');
   };
 
   const handleConfirmExitApp = () => {
@@ -1414,22 +1411,6 @@ export default function App() {
     handleMergeCustomCategories([sloka.category]);
   };
 
-  const handleApplyPreset = (preset: EqPresetKey) => {
-    setSoundSettings((prev) => ({
-      ...prev,
-      eqGains: [...EQ_PRESETS[preset].gains] as [number, number, number, number, number],
-      eqPreset: preset,
-    }));
-  };
-
-  const handleUpdateEqBand = (index: number, gainDb: number) => {
-    setSoundSettings((prev) => {
-      const nextGains = [...prev.eqGains] as [number, number, number, number, number];
-      nextGains[index] = gainDb;
-      return { ...prev, eqGains: nextGains, eqPreset: detectMatchingEqPreset(nextGains) };
-    });
-  };
-
   const handleApplyLoopRange = useCallback(
     async (startSec: number, endSec: number, playNow: boolean) => {
       if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
@@ -1585,19 +1566,16 @@ export default function App() {
         }}
       />
 
-      {/* Primary 5-Tab Workspace Navigation */}
+      {/* Primary 2-Tab Workspace Navigation */}
       <nav
         aria-label="Workspace sections"
         className="border-b border-line bg-surface"
       >
-        <div className="mx-auto flex max-w-[1360px] items-center gap-3 overflow-x-auto px-3 sm:gap-7 sm:px-6">
+        <div className="mx-auto flex max-w-[1360px] items-center gap-4 overflow-x-auto px-3 sm:gap-7 sm:px-6">
           {(
             [
               { id: 'library', label: 'Library', Icon: Library },
               { id: 'learn', label: 'Learn & Lyrics', Icon: BookOpen },
-              { id: 'vedic', label: 'Vedic Guru', Icon: GraduationCap },
-              { id: 'sound', label: 'Sound Studio', Icon: Sliders },
-              { id: 'lab', label: 'Audio Lab', Icon: Scissors },
             ] as Array<{ id: AppTab; label: string; Icon: typeof Library }>
           ).map(({ id, label, Icon }) => {
             const active = activeTab === id;
@@ -1661,15 +1639,32 @@ export default function App() {
             onToggleFavorite={(id) => void handleToggleFavorite(id)}
             onReorderQueue={(from, to) => void handleReorderQueue(from, to)}
             onMoveSlokaToCategory={(id, targetCat) => void handleMoveSlokaToCategory(id, targetCat)}
-            onSendToAudioLab={handleSendToAudioLab}
             onAddCustomCategory={handleAddCustomCategory}
             onRequestDeleteCategory={(cat) => setDeletingCategory(cat)}
             onOpenEdit={(sloka) => setEditingSloka(sloka)}
             onDownloadAudio={(audioId) => {
-              void exportAudioFile(audioId).catch((err) =>
-                showToast(err instanceof Error ? err.message : 'Download failed.', 'error')
-              );
+              void exportAudioFile(audioId)
+                .then((res) =>
+                  showToast(res.message, res.status === 'cancelled' ? 'info' : 'success')
+                )
+                .catch((err) =>
+                  showToast(err instanceof Error ? err.message : 'Download failed.', 'error')
+                );
             }}
+            onSaveToMusicFolder={(audioId) => {
+              void exportAudioFileToMusicFolder(audioId)
+                .then((res) =>
+                  showToast(res.message, res.status === 'cancelled' ? 'info' : 'success')
+                )
+                .catch((err) =>
+                  showToast(
+                    err instanceof Error ? err.message : 'Could not save to Slokas folder.',
+                    'error'
+                  )
+                );
+            }}
+            onSaveAllToSlokasFolder={() => void handleSaveAllToSlokasFolder()}
+            savingSlokasFolder={savingSlokasFolder}
             onRequestDelete={(sloka) => setDeletingSloka(sloka)}
             onOpenUpload={(targetCat) => handleOpenUploadForCategory(targetCat)}
             onOpenDriveRestore={() => handleOpenDrive('restore')}
@@ -1680,7 +1675,7 @@ export default function App() {
               setSelectedCategory('All');
             }}
           />
-        ) : activeTab === 'learn' ? (
+        ) : (
           <LearnLyricsView
             sloka={activeSloka}
             audio={activeAudio}
@@ -1753,38 +1748,6 @@ export default function App() {
             }}
             onOpenEdit={(sloka) => setEditingSloka(sloka)}
             onOpenUpload={() => setUploadOpen(true)}
-            onToast={showToast}
-          />
-        ) : activeTab === 'vedic' ? (
-          <VedicGuruView onToast={showToast} />
-        ) : activeTab === 'sound' ? (
-          <SoundStudioView
-            soundSettings={soundSettings}
-            isPlaying={isPlaying}
-            activeTitle={activeSloka?.title ?? null}
-            darkMode={darkMode}
-            onUpdateSettings={(patch) => setSoundSettings((p) => ({ ...p, ...patch }))}
-            onApplyPreset={handleApplyPreset}
-            onUpdateEqBand={handleUpdateEqBand}
-            onResetEq={() => {
-              setSoundSettings((p) => ({ ...p, eqGains: [0, 0, 0, 0, 0], eqPreset: 'flat' }));
-              showToast('EQ reset to Flat', 'info');
-            }}
-          />
-        ) : (
-          <AudioLabView
-            slokas={slokas}
-            customCategories={customCategories}
-            availableCategories={availableCategories}
-            preloadSlokaId={labPreloadSlokaId}
-            onPreloadConsumed={() => setLabPreloadSlokaId(null)}
-            onSaveTrimmedToLibrary={async (item) => {
-              const failures = await handleUploadFiles([item]);
-              if (failures.length === 0) {
-                showToast(`Saved trimmed "${item.title}" to Library`, 'success');
-              }
-            }}
-            onSaveTrimmedToAllCategories={handleSaveTrimmedToAllCategories}
             onToast={showToast}
           />
         )}

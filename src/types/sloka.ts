@@ -15,7 +15,7 @@ export type LearningStatus = 'New' | 'Practicing' | 'Memorized';
 
 export type LoopMode = 'off' | 'all' | 'one';
 
-export type AppTab = 'library' | 'learn' | 'vedic' | 'sound' | 'lab';
+export type AppTab = 'library' | 'learn';
 
 export type SortOption = 'sequence' | 'recent' | 'title-asc' | 'played-desc' | 'duration-desc';
 

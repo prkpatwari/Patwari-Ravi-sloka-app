@@ -6,13 +6,14 @@ import {
   Cloud,
   CloudDownload,
   Download,
+  FolderDown,
   FolderInput,
   FolderMinus,
+  Music,
   Pause,
   Pencil,
   Play,
   Plus,
-  Scissors,
   Search,
   Star,
   Trash2,
@@ -54,11 +55,13 @@ interface LibraryViewProps {
   onToggleFavorite: (slokaId: string) => void;
   onReorderQueue: (fromIdx: number, toIdx: number) => void;
   onMoveSlokaToCategory: (slokaId: string, targetCategory: SlokaCategory) => void;
-  onSendToAudioLab: (slokaId: string) => void;
   onAddCustomCategory: (name: string) => boolean;
   onRequestDeleteCategory: (category: string) => void;
   onOpenEdit: (sloka: SlokaEntry) => void;
   onDownloadAudio: (audioId: string) => void;
+  onSaveToMusicFolder: (audioId: string) => void;
+  onSaveAllToSlokasFolder: () => void;
+  savingSlokasFolder?: boolean;
   onRequestDelete: (sloka: SlokaEntry) => void;
   onOpenUpload: (targetCategory?: SlokaCategory) => void;
   onOpenDriveRestore: () => void;
@@ -93,11 +96,13 @@ export function LibraryView({
   onToggleFavorite,
   onReorderQueue,
   onMoveSlokaToCategory,
-  onSendToAudioLab,
   onAddCustomCategory,
   onRequestDeleteCategory,
   onOpenEdit,
   onDownloadAudio,
+  onSaveToMusicFolder,
+  onSaveAllToSlokasFolder,
+  savingSlokasFolder = false,
   onRequestDelete,
   onOpenUpload,
   onOpenDriveRestore,
@@ -345,6 +350,20 @@ export function LibraryView({
               >
                 <Play className="h-3 w-3 fill-current" aria-hidden="true" />
                 {playButtonLabel}
+              </button>
+            )}
+
+            {Object.keys(audioById).length > 0 && (
+              <button
+                type="button"
+                data-testid="save-all-slokas-folder"
+                disabled={savingSlokasFolder}
+                onClick={onSaveAllToSlokasFolder}
+                title="Create a Slokas folder and save all uploaded audio files inside it"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-50"
+              >
+                <FolderDown className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                {savingSlokasFolder ? 'Saving Slokas…' : 'Save to Slokas Folder'}
               </button>
             )}
 
@@ -701,15 +720,26 @@ export function LibraryView({
                       </button>
 
                       {audio ? (
-                        <button
-                          type="button"
-                          onClick={() => onDownloadAudio(audio.id)}
-                          aria-label={`Download ${sloka.title}`}
-                          title="Download original file"
-                          className="rounded-lg p-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink sm:p-2"
-                        >
-                          <Download className="h-4 w-4" aria-hidden="true" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onSaveToMusicFolder(audio.id)}
+                            aria-label={`Save ${sloka.title} to Music/Slokas folder`}
+                            title="Save to device Music/Slokas folder"
+                            className="rounded-lg p-1.5 text-muted transition-colors hover:bg-subtle hover:text-saffron sm:p-2"
+                          >
+                            <Music className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDownloadAudio(audio.id)}
+                            aria-label={`Download ${sloka.title} to Downloads folder`}
+                            title="Save to device Downloads folder"
+                            className="rounded-lg p-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink sm:p-2"
+                          >
+                            <Download className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </>
                       ) : isCloudOnly ? (
                         <button
                           type="button"
@@ -769,27 +799,6 @@ export function LibraryView({
                           </button>
                         );
                       })}
-                      <span
-                        aria-hidden="true"
-                        className="mx-0.5 hidden h-4 w-px bg-[var(--border-line)] sm:inline-block"
-                      />
-                      <button
-                        type="button"
-                        disabled={isCloudOnly || !audio}
-                        onClick={() => {
-                          onSendToAudioLab(sloka.id);
-                          setMovingSlokaId(null);
-                        }}
-                        title={
-                          isCloudOnly || !audio
-                            ? 'Restore audio from Google Drive first to trim it'
-                            : 'Open a copy in Audio Lab for trimming (keeps original safe)'
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-saffron)] bg-saffron-soft px-2.5 py-1 text-xs font-semibold text-saffron transition-colors hover:bg-saffron hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
-                        Audio Lab (Trim)
-                      </button>
                       <button
                         type="button"
                         onClick={() => setMovingSlokaId(null)}

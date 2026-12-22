@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { trimStoredAudioRangeToWav } from '../services/audioTrimService';
+import { saveAudioToDownloads } from '../services/deviceFileSave';
 import type {
   AudioFileSummary,
   LearningStatus,
@@ -131,6 +132,7 @@ export function LearnLyricsView({
   const [clipCategory, setClipCategory] = useState<SlokaCategory>('Daily Chants');
   const [clipSmoothFades, setClipSmoothFades] = useState(true);
   const [clipCopyLyrics, setClipCopyLyrics] = useState(true);
+  const [clipDownloadToDevice, setClipDownloadToDevice] = useState(true);
   const [trimBusy, setTrimBusy] = useState(false);
   const [savedClipInfo, setSavedClipInfo] = useState<{ slokaId: string; title: string } | null>(null);
 
@@ -313,6 +315,13 @@ export function LearnLyricsView({
       });
 
       if (saved) {
+        if (clipDownloadToDevice) {
+          const dl = await saveAudioToDownloads(trimmed.blob, trimmed.fileName);
+          onToast(
+            `${dl.message} Saved copy "${saved.title}" to Library (original untouched).`,
+            'success'
+          );
+        }
         setSavedClipInfo(saved);
         setTrimPanelOpen(false);
       }
@@ -342,17 +351,10 @@ export function LearnLyricsView({
         smoothFades: clipSmoothFades,
       });
 
-      const url = URL.createObjectURL(trimmed.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = trimmed.fileName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+      const dl = await saveAudioToDownloads(trimmed.blob, trimmed.fileName);
       onToast(
-        `Downloaded "${trimmed.fileName}" (${formatFileSize(trimmed.blob.size)}) — original kept intact`,
-        'success'
+        `${dl.message} (${formatFileSize(trimmed.blob.size)}) — original kept intact`,
+        dl.status === 'cancelled' ? 'info' : 'success'
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not export trimmed WAV file.';
@@ -836,6 +838,16 @@ export function LearnLyricsView({
                       />
                       <span>Include Telugu &amp; Sanskrit lyrics with clip</span>
                     </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        data-testid="learn-trim-auto-download"
+                        checked={clipDownloadToDevice}
+                        onChange={(e) => setClipDownloadToDevice(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[var(--accent-saffron)]"
+                      />
+                      <span>Also download trimmed file to device Downloads folder</span>
+                    </label>
                   </div>
 
                   <div className="mt-3.5 flex flex-wrap items-center gap-2">
@@ -857,7 +869,7 @@ export function LearnLyricsView({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-50"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      Download WAV
+                      Download to Downloads
                     </button>
                     <button
                       type="button"
