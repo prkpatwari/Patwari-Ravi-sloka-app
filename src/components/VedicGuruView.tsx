@@ -24,6 +24,7 @@ import {
   extractChantFromPhoto,
   listDeviceVoices,
   vedicGuruEngine,
+  type GuruAudioStatus,
 } from '../services/vedicGuruEngine';
 import { extractTextFromPdfFile } from '../utils/pdfTextExtractor';
 import {
@@ -77,17 +78,19 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
   const [mode, setMode] = useState<VedicMode>('word2word');
   const [repeatCount, setRepeatCount] = useState<number>(10);
   const [speechRate, setSpeechRate] = useState<number>(0.9);
-  const [useToneCue, setUseToneCue] = useState<boolean>(true);
+  const [useToneCue, setUseToneCue] = useState<boolean>(false);
   const [fontScale, setFontScale] = useState<number>(1.0);
 
-  // Voice pronunciation model state (Telugu / Sanskrit / etc.)
+  // Voice pronunciation model state (single clean voice, no dub tone by default)
   const [voiceModel, setVoiceModel] = useState<VedicVoiceModel>('telugu');
-  const [voiceEngine, setVoiceEngine] = useState<VedicVoiceEngine>('studio');
+  const [voiceEngine, setVoiceEngine] = useState<VedicVoiceEngine>('device');
   const [guruVoiceName, setGuruVoiceName] = useState<VedicGuruVoiceName>('Charon');
   const [deviceVoiceURI, setDeviceVoiceURI] = useState<string>('');
   const [deviceVoices, setDeviceVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [studioKeyReady, setStudioKeyReady] = useState<boolean | null>(null);
   const [isTestingVoice, setIsTestingVoice] = useState<boolean>(false);
+  const [audioStatus, setAudioStatus] = useState<GuruAudioStatus>('idle');
+  const [audioStatusDetail, setAudioStatusDetail] = useState<string>('');
 
   // Playback anchor & step cursor
   const [anchor, setAnchor] = useState<{ lineIdx: number; wordIdx: number }>({
@@ -209,6 +212,8 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
     teachingActiveRef.current = false;
     setIsTeaching(false);
     setIsTestingVoice(false);
+    setAudioStatus('idle');
+    setAudioStatusDetail('');
     vedicGuruEngine.stop();
   }, []);
 
@@ -259,6 +264,11 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
     [onToast]
   );
 
+  const handleAudioStatusChange = useCallback((status: GuruAudioStatus, detail?: string) => {
+    setAudioStatus(status);
+    setAudioStatusDetail(detail ?? '');
+  }, []);
+
   // Speak the current step and auto-advance through the entire sequence
   useEffect(() => {
     if (!isTeaching) return;
@@ -283,6 +293,7 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
         isCombined: currentStep.kind === 'combine' || currentStep.kind === 'line',
         deviceVoiceURI: deviceVoiceURI || undefined,
         onFallback: handleFallbackNotice,
+        onStatusChange: handleAudioStatusChange,
       })
       .then(() => {
         if (cancelled || !teachingActiveRef.current) return;
@@ -291,6 +302,8 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
         } else {
           teachingActiveRef.current = false;
           setIsTeaching(false);
+          setAudioStatus('idle');
+          setAudioStatusDetail('');
           setCompletedBanner(true);
           onToast(
             mode === 'word2word'
@@ -323,6 +336,7 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
     repeatCount,
     onToast,
     handleFallbackNotice,
+    handleAudioStatusChange,
   ]);
 
   // Gently scroll active line into view during teaching
@@ -341,6 +355,8 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
       onToast('This lesson has no chant words to teach yet.', 'warning');
       return;
     }
+    // Unlock audio synchronously within the user's tap/click gesture
+    vedicGuruEngine.unlock();
     vedicGuruEngine.resetFallbackNotice();
     if (completedBanner || stepIdx >= totalSteps) {
       setStepIdx(0);
@@ -355,6 +371,8 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
       return;
     }
     stopGuru();
+    // Unlock audio synchronously within the user's tap/click gesture
+    vedicGuruEngine.unlock();
     vedicGuruEngine.resetFallbackNotice();
     setIsTestingVoice(true);
 
@@ -375,9 +393,12 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
         useToneCue,
         deviceVoiceURI: deviceVoiceURI || undefined,
         onFallback: handleFallbackNotice,
+        onStatusChange: handleAudioStatusChange,
       })
       .finally(() => {
         setIsTestingVoice(false);
+        setAudioStatus('idle');
+        setAudioStatusDetail('');
       });
   };
 
@@ -409,9 +430,10 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
     });
     setStepIdx(0);
     if (autoStart) {
-      window.setTimeout(() => {
-        setIsTeaching(true);
-      }, 40);
+      // Unlock synchronously and start immediately without breaking the gesture chain
+      vedicGuruEngine.unlock();
+      vedicGuruEngine.resetFallbackNotice();
+      setIsTeaching(true);
     }
   };
 
@@ -582,7 +604,15 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
     VEDIC_VOICE_MODEL_OPTIONS.find((v) => v.id === voiceModel) ?? VEDIC_VOICE_MODEL_OPTIONS[0];
 
   const sortedDeviceVoices = useMemo(() => {
-    return [...deviceVoices].sort((a, b) => {
+    const seen = new Set<string>();
+    const unique: SpeechSynthesisVoice[] = [];
+    for (const voice of deviceVoices) {
+      const dedupeKey = `${voice.voiceURI}::${voice.lang}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      unique.push(voice);
+    }
+    return unique.sort((a, b) => {
       const aIndic = /^(te|sa|hi|ta|kn|en-in)/i.test(a.lang) ? 0 : 1;
       const bIndic = /^(te|sa|hi|ta|kn|en-in)/i.test(b.lang) ? 0 : 1;
       if (aIndic !== bIndic) return aIndic - bIndic;
@@ -971,8 +1001,8 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
                   className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs font-semibold text-ink"
                 >
                   <option value="">Auto-match ({activeVoiceModelMeta.shortLabel})</option>
-                  {sortedDeviceVoices.map((v) => (
-                    <option key={v.voiceURI} value={v.voiceURI}>
+                  {sortedDeviceVoices.map((v, idx) => (
+                    <option key={`${v.voiceURI}::${v.lang}::${idx}`} value={v.voiceURI}>
                       {v.name} ({v.lang})
                     </option>
                   ))}
@@ -1053,7 +1083,7 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
                 ) : (
                   <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                Svara Tone {useToneCue ? 'On' : 'Off'}
+                Pitch Chime {useToneCue ? 'On' : 'Off'}
               </button>
 
               <div className="inline-flex items-center rounded-lg border border-line bg-surface">
@@ -1091,6 +1121,18 @@ export function VedicGuruView({ onToast }: VedicGuruViewProps) {
                   >
                     <span aria-hidden="true">{SVARA_ARROW[currentStep.dominantSvara]}</span>
                     {activeSvaraMeta.label}
+                  </span>
+                )}
+                {audioStatus !== 'idle' && audioStatusDetail && (
+                  <span
+                    data-testid="vedic-audio-status"
+                    className={`font-medium ${
+                      audioStatus === 'fallback'
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-saffron'
+                    }`}
+                  >
+                    {audioStatusDetail}
                   </span>
                 )}
                 {completedBanner && (

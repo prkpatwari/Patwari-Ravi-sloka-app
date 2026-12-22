@@ -23,10 +23,15 @@ const ai = new GoogleGenAI({
 });
 
 // Dedicated v1beta client for Gemini 3.8 TTS (audio models require v1beta).
+// Fail fast (1 attempt, 12s timeout) so the UI never hangs on "Loading voice…" during rate limits.
 const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
   httpOptions: {
+    timeout: 12000,
+    retryOptions: {
+      attempts: 1,
+    },
     headers: {
       'User-Agent': 'aistudio-build',
     },
@@ -255,31 +260,45 @@ app.post('/api/vedic/tts', async (req: Request, res: Response) => {
         ? 'moderate steady chanting pace'
         : 'flowing crisp chanting pace';
 
-    const interaction = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    let interaction;
+    try {
+      interaction = await Promise.race([
+        audioAi.interactions.create({
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
             {
-              type: 'speech_metadata',
-              style: `${langInfo.styleLabel}, ${paceHint}, ${svaraHint}. Chant only the exact words given with no extra commentary.`,
+              type: 'text',
+              text,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: `${langInfo.styleLabel}, ${paceHint}, ${svaraHint}. Chant only the exact words given with no extra commentary.`,
+                },
+              ],
             },
           ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: langInfo.bcp47,
-            voice: voiceName,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: langInfo.bcp47,
+                voice: voiceName,
+              },
+            ],
           },
-        ],
-      },
-      store: false,
-    });
+          store: false,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          controller.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Studio Voice timed out due to rate limit. Please use Device Voice for uninterrupted chanting.'), { status: 429 }));
+          });
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
 
     const audio = interaction.output_audio;
     if (!audio?.data) {
