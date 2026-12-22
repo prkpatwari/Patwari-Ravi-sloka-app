@@ -298,3 +298,39 @@ export function buildTrimmedFilename(originalName: string, mode: TrimMode): stri
     .replace(/^_+|_+$/g, '') || 'sloka';
   return `${base}_${mode === 'keep' ? 'trimmed' : 'cut'}.wav`;
 }
+
+/**
+ * Formats seconds as compact m:ss for clip titles (e.g. "0:04", "1:12").
+ */
+export function formatShortRangeStamp(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const totalSec = Math.round(seconds);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Generates a readable title for a trimmed A–B loop copy while keeping the original title intact.
+ */
+export function makeLoopClipTitle(baseTitle: string, startSec: number, endSec: number): string {
+  const cleaned = baseTitle.trim() || 'Sloka';
+  const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+  const safeEnd = Math.max(safeStart, Number.isFinite(endSec) ? endSec : safeStart);
+  return `${cleaned} (Loop ${formatShortRangeStamp(safeStart)}–${formatShortRangeStamp(safeEnd)})`;
+}
+
+/**
+ * Builds a filesystem-safe WAV filename for a trimmed A–B loop portion.
+ */
+export function buildLoopClipFilename(baseTitle: string, startSec: number, endSec: number): string {
+  const stem = baseTitle
+    .trim()
+    .replace(/\.[a-z0-9]{2,5}$/i, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'sloka';
+  const s = Math.max(0, Math.round(Number.isFinite(startSec) ? startSec : 0));
+  const e = Math.max(s, Math.round(Number.isFinite(endSec) ? endSec : s));
+  return `${stem}_loop_${s}s-${e}s.wav`;
+}
+

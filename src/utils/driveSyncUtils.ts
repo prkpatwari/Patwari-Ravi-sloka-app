@@ -188,3 +188,39 @@ export function mergeManifestForSave(input: {
     slokas: Array.from(mergedById.values()),
   };
 }
+
+/**
+ * Converts Google / Firebase sign-in errors into clear, actionable guidance.
+ */
+export function describeGoogleAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const message =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+
+  switch (code) {
+    case 'auth/popup-blocked':
+      return 'Sign-in pop-up was blocked by your browser. Allow pop-ups for this app and tap Sign in with Google again.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in window was closed before finishing. Tap Sign in with Google to try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Another sign-in window is already open. Finish or close it, then try again.';
+    case 'auth/unauthorized-domain':
+      return 'This app address is not authorized for Google Sign-In yet. Open the app from its main web link or add this domain in Firebase Auth settings.';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Google Drive sign-in pop-ups are not supported inside this embedded APK viewer. Open the web version in Chrome to back up or restore Drive files.';
+    case 'auth/network-request-failed':
+      return 'Network error while connecting to Google Drive. Check your internet connection and try again.';
+    case 'auth/invalid-credential':
+    case 'auth/account-exists-with-different-credential':
+      return 'Could not verify your Google account credentials. Please sign in again with your Google account.';
+    default:
+      if (message.trim()) {
+        return `Could not connect to Google Drive: ${message.trim()}`;
+      }
+      return 'Sign-in could not finish. Allow pop-ups, check your internet connection, or open this app in Chrome if using the Android APK.';
+  }
+}
+

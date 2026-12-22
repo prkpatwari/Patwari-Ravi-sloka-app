@@ -16,6 +16,15 @@ import {
 } from '../utils/audioUtils';
 import { synthesizeMeditativeWavBlob } from '../utils/seedAudio';
 import { SEED_SLOKAS } from '../utils/seedData';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  LOCAL_BACKUP_APP_ID,
+  LOCAL_BACKUP_VERSION,
+  parseLocalBackupJson,
+  type LocalLibraryBackup,
+  type SerializedAudioEntry,
+} from '../utils/backupFileUtils';
 
 const DB_NAME = 'patwari-ravi-sloka-db';
 const DB_VERSION = 2;
@@ -1113,4 +1122,192 @@ export async function clearAllWallpapers(): Promise<void> {
     }
   });
   void db;
+}
+
+/**
+ * Asks the browser / Android WebView to keep IndexedDB audio storage persistent
+ * so it is not evicted automatically during updates or low-storage cleanup.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.persist) return false;
+  try {
+    const already = await navigator.storage.persisted?.();
+    if (already) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+export async function exportLibraryToBackupBlob(): Promise<{
+  blob: Blob;
+  trackCount: number;
+  audioCount: number;
+}> {
+  const db = await openDatabase();
+  const tx = db.transaction([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readonly');
+  const [rawSlokas, rawAudio, savedCats, hiddenDefaults] = await Promise.all([
+    idbRequest<Array<Partial<SlokaEntry>>>(tx.objectStore(SLOKA_STORE).getAll()),
+    idbRequest<AudioFileRecord[]>(tx.objectStore(AUDIO_STORE).getAll()),
+    idbRequest<{ key: string; value: string[] } | undefined>(
+      tx.objectStore(META_STORE).get('custom-categories')
+    ),
+    idbRequest<{ key: string; value: string[] } | undefined>(
+      tx.objectStore(META_STORE).get('hidden-default-categories')
+    ),
+  ]);
+
+  const slokas = rawSlokas
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry, idx) => normalizeSloka(entry, idx));
+
+  const serializedAudio: SerializedAudioEntry[] = [];
+  for (const rec of rawAudio) {
+    if (!rec || !(rec.blob instanceof Blob)) continue;
+    const bytes = new Uint8Array(await rec.blob.arrayBuffer());
+    serializedAudio.push({
+      id: rec.id,
+      title: rec.title,
+      originalName: rec.originalName,
+      mimeType: rec.mimeType,
+      formatLabel: rec.formatLabel,
+      sizeBytes: rec.sizeBytes || bytes.byteLength,
+      durationSec: rec.durationSec,
+      peaks: Array.isArray(rec.peaks) ? rec.peaks : [],
+      isSeeded: Boolean(rec.isSeeded),
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+      base64Data: bytesToBase64(bytes),
+    });
+  }
+
+  const payload: LocalLibraryBackup = {
+    app: LOCAL_BACKUP_APP_ID,
+    version: LOCAL_BACKUP_VERSION,
+    exportedAt: Date.now(),
+    customCategories: Array.isArray(savedCats?.value) ? savedCats.value : [],
+    hiddenDefaultCategories: Array.isArray(hiddenDefaults?.value) ? hiddenDefaults.value : [],
+    slokas,
+    audioFiles: serializedAudio,
+  };
+
+  return {
+    blob: new Blob([JSON.stringify(payload)], { type: 'application/json' }),
+    trackCount: slokas.length,
+    audioCount: serializedAudio.length,
+  };
+}
+
+export async function importLibraryFromBackupJson(rawText: string): Promise<{
+  restoredTracks: number;
+  restoredAudioFiles: number;
+  skippedExisting: number;
+}> {
+  const parsed = parseLocalBackupJson(rawText);
+  if (!parsed.ok) {
+    throw new Error(parsed.error);
+  }
+  const backup = parsed.backup;
+
+  let restoredTracks = 0;
+  let restoredAudioFiles = 0;
+  let skippedExisting = 0;
+
+  await runTx([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readwrite', async (tx) => {
+    const slokaStore = tx.objectStore(SLOKA_STORE);
+    const audioStore = tx.objectStore(AUDIO_STORE);
+    const metaStore = tx.objectStore(META_STORE);
+
+    // Restore any missing audio blobs without overwriting existing local copies
+    for (const entry of backup.audioFiles) {
+      const existingAudio = await idbRequest<AudioFileRecord | undefined>(audioStore.get(entry.id));
+      if (existingAudio) continue;
+      const bytes = base64ToBytes(entry.base64Data);
+      const copyBuffer = new Uint8Array(bytes.byteLength);
+      copyBuffer.set(bytes);
+      const blob = new Blob([copyBuffer.buffer], { type: entry.mimeType || 'audio/mpeg' });
+      const record: AudioFileRecord = {
+        id: entry.id,
+        title: entry.title,
+        originalName: entry.originalName,
+        mimeType: entry.mimeType,
+        formatLabel: entry.formatLabel,
+        sizeBytes: entry.sizeBytes || blob.size,
+        durationSec: entry.durationSec,
+        peaks: entry.peaks,
+        blob,
+        isSeeded: entry.isSeeded,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+      };
+      audioStore.put(record);
+      restoredAudioFiles += 1;
+    }
+
+    // Restore tracks non-destructively (keep existing local tracks untouched unless missing audio)
+    for (const s of backup.slokas) {
+      const existingSloka = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(s.id));
+      if (existingSloka) {
+        if (!existingSloka.audioId && s.audioId) {
+          slokaStore.put({ ...existingSloka, audioId: s.audioId, cloudOnly: false });
+          restoredTracks += 1;
+        } else {
+          skippedExisting += 1;
+        }
+        continue;
+      }
+      slokaStore.put(s);
+      restoredTracks += 1;
+    }
+
+    // Merge custom categories non-destructively
+    const existingCatsRec = await idbRequest<{ key: string; value: string[] } | undefined>(
+      metaStore.get('custom-categories')
+    );
+    const catSet = new Set<string>();
+    const mergedCats: string[] = [];
+    for (const c of [...(existingCatsRec?.value ?? []), ...backup.customCategories]) {
+      const trimmed = typeof c === 'string' ? c.trim() : '';
+      if (!trimmed || DEFAULT_CATEGORIES.includes(trimmed as never)) continue;
+      const lower = trimmed.toLowerCase();
+      if (catSet.has(lower)) continue;
+      catSet.add(lower);
+      mergedCats.push(trimmed);
+    }
+    metaStore.put({ key: 'custom-categories', value: mergedCats });
+    metaStore.put({ key: 'seeded-v2', value: true });
+  });
+
+  return { restoredTracks, restoredAudioFiles, skippedExisting };
+}
+
+const VEDIC_LESSONS_META_KEY = 'vedic-guru-lessons-v1';
+
+export interface StoredVedicLessonRecord {
+  id: string;
+  title: string;
+  subtitle: string;
+  sourceType: 'builtin' | 'pdf' | 'txt' | 'pasted' | 'photo';
+  sourceScript: 'telugu' | 'devanagari' | 'english' | 'tamil' | 'kannada';
+  rawText: string;
+  fileName?: string;
+  createdAt: number;
+}
+
+export async function loadVedicLessons(): Promise<StoredVedicLessonRecord[]> {
+  const db = await openDatabase();
+  const tx = db.transaction(META_STORE, 'readonly');
+  const rec = await idbRequest<{ key: string; value: StoredVedicLessonRecord[] } | undefined>(
+    tx.objectStore(META_STORE).get(VEDIC_LESSONS_META_KEY)
+  );
+  if (!Array.isArray(rec?.value)) return [];
+  return rec.value.filter(
+    (item) => item && typeof item.id === 'string' && typeof item.rawText === 'string'
+  );
+}
+
+export async function saveVedicLessons(lessons: StoredVedicLessonRecord[]): Promise<void> {
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).put({ key: VEDIC_LESSONS_META_KEY, value: lessons });
+  });
 }

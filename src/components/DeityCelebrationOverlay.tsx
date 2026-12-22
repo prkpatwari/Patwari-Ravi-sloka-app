@@ -280,6 +280,65 @@ export function DeityEmblemSvg({
   }
 }
 
+function TempleBellSvg({ color }: { color: string }) {
+  return (
+    <svg
+      viewBox="0 0 36 44"
+      className="blessing-bell-swing h-9 w-8 shrink-0 drop-shadow-sm"
+      aria-hidden="true"
+    >
+      <path d="M18 2V8" stroke={color} strokeWidth="2.5" strokeLinecap="round" />
+      <circle cx="18" cy="9" r="3" fill={color} />
+      <path
+        d="M18 11C11 11 8 18 7 28L4 32H32L29 28C28 18 25 11 18 11Z"
+        fill="#E3A42B"
+        stroke="#B87A14"
+        strokeWidth="1.2"
+      />
+      <path d="M11 28H25" stroke="#FFF4CC" strokeWidth="1.6" strokeLinecap="round" opacity="0.7" />
+      <circle cx="18" cy="35" r="3.2" fill="#B87A14" />
+    </svg>
+  );
+}
+
+function FestiveToranBanner({ accent, secondary }: { accent: string; secondary: string }) {
+  const swatches = [0, 1, 2, 3, 4, 5, 6, 7];
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute top-[104px] right-0 left-0 flex justify-center overflow-hidden opacity-95 sm:top-[110px]"
+    >
+      <svg
+        viewBox="0 0 960 64"
+        className="h-12 w-full max-w-[1200px] sm:h-16"
+        preserveAspectRatio="xMidYMin slice"
+      >
+        <path
+          d="M0 6 Q60 44 120 6 Q180 44 240 6 Q300 44 360 6 Q420 44 480 6 Q540 44 600 6 Q660 44 720 6 Q780 44 840 6 Q900 44 960 6"
+          fill="none"
+          stroke={secondary}
+          strokeWidth="3.2"
+        />
+        {swatches.map((i) => {
+          const cx = i * 120 + 60;
+          return (
+            <g key={i}>
+              <path
+                d={`M${cx - 10} 20 Q${cx} 42 ${cx + 10} 20`}
+                fill="#3B8E73"
+                fillOpacity="0.82"
+              />
+              <circle cx={cx} cy="22" r="7.5" fill={accent} />
+              <circle cx={cx} cy="22" r="3.5" fill="#FFE082" />
+              <circle cx={cx} cy="34" r="4" fill={secondary} />
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
 export function DeityCelebrationOverlay({
   animationKey,
   nonce,
@@ -289,7 +348,7 @@ export function DeityCelebrationOverlay({
   const spec = animationKey ? DEITY_ANIMATION_MAP[animationKey] : null;
 
   const particles = useMemo(
-    () => (animationKey ? generateBlessingParticles(animationKey, 26, nonce + 1) : []),
+    () => (animationKey ? generateBlessingParticles(animationKey, 28, nonce + 1) : []),
     [animationKey, nonce]
   );
 
@@ -309,6 +368,9 @@ export function DeityCelebrationOverlay({
       data-deity-key={animationKey}
       className="pointer-events-none fixed inset-0 z-40 overflow-hidden"
     >
+      {/* Festive Toran Garland Arch */}
+      <FestiveToranBanner accent={spec.accentColor} secondary={spec.secondaryColor} />
+
       {/* Floating / Falling Sacred Particles */}
       {particles.map((p) => {
         const style = {
@@ -342,14 +404,14 @@ export function DeityCelebrationOverlay({
       })}
 
       {/* Center Google-Holiday-Style Sacred Greeting Card */}
-      <div className="flex h-full w-full items-center justify-center px-4 pb-16">
+      <div className="flex h-full w-full items-center justify-center px-4 pb-24">
         <div
           style={{
             backgroundColor: darkMode ? spec.glowBgDark : spec.glowBgLight,
             borderColor: spec.accentColor + '55',
             animationDuration: `${spec.durationMs - 150}ms`,
           }}
-          className="blessing-emblem-pop relative flex flex-col items-center rounded-3xl border px-8 py-6 text-center shadow-2xl backdrop-blur-md"
+          className="blessing-emblem-pop relative flex flex-col items-center rounded-3xl border px-7 py-6 text-center shadow-2xl backdrop-blur-md sm:px-9"
         >
           {/* Soft expanding sacred ripple ring */}
           <span
@@ -357,10 +419,14 @@ export function DeityCelebrationOverlay({
             style={{ borderColor: spec.accentColor }}
             className="blessing-ripple absolute top-6 h-16 w-16 rounded-full border-2 opacity-40"
           />
-          <DeityEmblemSvg animationKey={animationKey} className="relative h-20 w-20 drop-shadow-sm" />
+          <div className="relative flex items-center gap-4">
+            <TempleBellSvg color={spec.accentColor} />
+            <DeityEmblemSvg animationKey={animationKey} className="relative h-20 w-20 drop-shadow-sm sm:h-24 sm:w-24" />
+            <TempleBellSvg color={spec.accentColor} />
+          </div>
           <p
             style={{ color: spec.accentColor }}
-            className="mt-2.5 text-[11px] font-semibold tracking-[0.16em] uppercase"
+            className="mt-3 text-[11px] font-semibold tracking-[0.16em] uppercase"
           >
             {spec.festivalName}
           </p>
@@ -373,3 +439,4 @@ export function DeityCelebrationOverlay({
     </div>
   );
 }
+

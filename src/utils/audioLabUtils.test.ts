@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildLoopClipFilename,
   buildTrimmedFilename,
   clampSelection,
   computeOutputDuration,
   detectSilenceBounds,
   encodeChannelsToWavArrayBuffer,
   formatPreciseTime,
+  makeLoopClipTitle,
   parseTimeInput,
   processPcmChannels,
 } from './audioLabUtils';
@@ -91,4 +93,10 @@ test('encodeChannelsToWavArrayBuffer produces valid RIFF WAVE header', () => {
 test('buildTrimmedFilename creates safe download names', () => {
   assert.equal(buildTrimmedFilename('Om Namah Shivaya.mp3', 'keep'), 'Om_Namah_Shivaya_trimmed.wav');
   assert.equal(buildTrimmedFilename('chant.m4a', 'cut'), 'chant_cut.wav');
+});
+
+test('makeLoopClipTitle and buildLoopClipFilename preserve clarity without overwriting original', () => {
+  assert.equal(makeLoopClipTitle('Sri Rudram', 12.4, 28.8), 'Sri Rudram (Loop 0:12–0:29)');
+  assert.equal(makeLoopClipTitle('', 0, 5), 'Sloka (Loop 0:00–0:05)');
+  assert.equal(buildLoopClipFilename('Sri Rudram.mp3', 12.4, 28.8), 'Sri_Rudram_loop_12s-29s.wav');
 });

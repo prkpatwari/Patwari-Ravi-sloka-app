@@ -8,6 +8,7 @@ import type {
 } from '../types/sloka';
 import {
   computeMissingDriveFiles,
+  describeGoogleAuthError,
   findMatchingDriveFileId,
   findMatchingLocalSloka,
   mergeManifestForSave,
@@ -211,3 +212,15 @@ test('mergeManifestForSave preserves remote entries and categories not on curren
   assert.equal(preserved?.title, 'Old Backup Track');
   assert.equal(preserved?.driveFileId, 'drive-old');
 });
+
+test('describeGoogleAuthError returns clear guidance for common sign-in failures', () => {
+  assert.match(describeGoogleAuthError({ code: 'auth/popup-blocked' }), /pop-up/i);
+  assert.match(describeGoogleAuthError({ code: 'auth/unauthorized-domain' }), /authorized/i);
+  assert.match(
+    describeGoogleAuthError({ code: 'auth/operation-not-supported-in-this-environment' }),
+    /APK/i
+  );
+  assert.match(describeGoogleAuthError({ code: 'auth/network-request-failed' }), /internet/i);
+  assert.match(describeGoogleAuthError(new Error('Token missing')), /Token missing/);
+});
+

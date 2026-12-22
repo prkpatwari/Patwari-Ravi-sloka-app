@@ -57,7 +57,11 @@ jobs:
           {
             "appId": "com.patwariravi.slokaplayer",
             "appName": "Patwari Ravi Sloka Player",
-            "webDir": "dist"
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https",
+              "hostname": "localhost"
+            }
           }
           EOF
 
@@ -66,9 +70,10 @@ jobs:
           ./node_modules/.bin/cap add android
           ./node_modules/.bin/cap sync android
 
-      - name: Add background playback permissions to AndroidManifest.xml
+      - name: Configure AndroidManifest permissions and preserve app data on updates
         run: |
           python3 - << 'PY'
+          import re
           from pathlib import Path
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
@@ -88,10 +93,13 @@ jobs:
               if idx == -1:
                   raise SystemExit("Could not locate <application> in AndroidManifest.xml")
               block = "\n".join(missing) + "\n\n    "
-              manifest.write_text(text[:idx] + block + text[idx:], encoding="utf-8")
-              print("Added permissions:", ", ".join(perms))
+              text = text[:idx] + block + text[idx:]
+          if 'android:allowBackup=' in text:
+              text = re.sub(r'android:allowBackup="[^"]*"', 'android:allowBackup="true"', text, count=1)
           else:
-              print("Background playback permissions already present.")
+              text = text.replace('<application', '<application android:allowBackup="true"', 1)
+          manifest.write_text(text, encoding="utf-8")
+          print("Updated AndroidManifest.xml (permissions + allowBackup=true).")
           PY
 
       - name: Restore persistent APK signing keystore (keeps app data on updates)
@@ -100,22 +108,30 @@ jobs:
           path: ~/.android/debug.keystore
           key: android-debug-keystore-com-patwariravi-slokaplayer-v1
 
-      - name: Ensure debug keystore exists
+      - name: Configure signing keystore (permanent secret preferred, cached fallback)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p ~/.android
-          if [ ! -f ~/.android/debug.keystore ]; then
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
+            echo "Loaded permanent signing keystore from repository secret."
+          elif [ -f ~/.android/debug.keystore ]; then
+            echo "Reusing cached signing keystore so APK updates preserve existing files."
+          else
+            echo "::warning::Generating a new debug keystore. Save it as ANDROID_KEYSTORE_BASE64 secret so future APK updates never require uninstalling and deleting app files."
             keytool -genkeypair -v \
               -keystore ~/.android/debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
+              -storepass "${ANDROID_KEYSTORE_PASSWORD:-android}" \
+              -alias "${ANDROID_KEY_ALIAS:-androiddebugkey}" \
+              -keypass "${ANDROID_KEY_PASSWORD:-android}" \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Patwari Ravi Sloka Player,O=Android,C=US"
-            echo "Generated initial persistent debug keystore."
-          else
-            echo "Reusing cached signing keystore so APK updates preserve existing files."
           fi
 
       - name: Set incremental versionCode so APK updates install cleanly

@@ -9,6 +9,7 @@ export const DEFAULT_OVERLAY_OPACITY = 0.58;
 export const WORKSPACE_WALLPAPER_TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'library', label: 'Library' },
   { id: 'learn', label: 'Learn & Lyrics' },
+  { id: 'vedic', label: 'Vedic Guru' },
   { id: 'sound', label: 'Sound Studio' },
   { id: 'lab', label: 'Audio Lab' },
 ];

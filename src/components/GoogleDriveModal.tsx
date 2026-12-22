@@ -4,12 +4,14 @@ import {
   Cloud,
   CloudDownload,
   CloudUpload,
+  Download,
   ExternalLink,
   Folder,
   HardDrive,
   LogOut,
   RefreshCw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -37,11 +39,17 @@ import {
   signInWithGoogleForDrive,
   signOutGoogleDrive,
 } from '../services/googleAuth';
-import { getAudioBlob } from '../services/storageDb';
+import {
+  exportLibraryToBackupBlob,
+  getAudioBlob,
+  importLibraryFromBackupJson,
+} from '../services/storageDb';
 import { formatFileSize } from '../utils/audioUtils';
+import { buildBackupFileName } from '../utils/backupFileUtils';
 import { getNextCategoryOrder } from '../utils/categoryUtils';
 import {
   computeMissingDriveFiles,
+  describeGoogleAuthError,
   findMatchingDriveFileId,
   findMatchingLocalSloka,
   mergeManifestForSave,
@@ -119,6 +127,7 @@ interface GoogleDriveModalProps {
     }
   ) => Promise<void>;
   onMergeCustomCategories: (cats: string[]) => void;
+  onReloadLibrary: () => Promise<void>;
   onToast: (message: string, tone?: 'info' | 'success' | 'error' | 'warning') => void;
   initialSubTab?: 'backup' | 'restore';
 }
@@ -147,6 +156,7 @@ export function GoogleDriveModal({
   onRestoreExistingSloka,
   onImportNewFromDrive,
   onMergeCustomCategories,
+  onReloadLibrary,
   onToast,
   initialSubTab = 'backup',
 }: GoogleDriveModalProps) {
@@ -156,6 +166,9 @@ export function GoogleDriveModal({
   const [token, setToken] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState(false);
+  const [offlineStatus, setOfflineStatus] = useState<string | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [subTab, setSubTab] = useState<'backup' | 'restore'>(initialSubTab);
   const [folderId, setFolderId] = useState<string | null>(null);
@@ -473,8 +486,8 @@ export function GoogleDriveModal({
       setUser(res.user);
       setToken(res.accessToken);
       setNeedsAuth(false);
-    } catch {
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+    } catch (err) {
+      setAuthNotice(describeGoogleAuthError(err));
     } finally {
       setIsSigningIn(false);
     }
@@ -490,6 +503,54 @@ export function GoogleDriveModal({
     setManifest(null);
     autoRestoredTokenRef.current = null;
     onToast('Signed out of Google Drive', 'info');
+  };
+
+  const handleSaveOfflineBackup = async () => {
+    setOfflineBusy(true);
+    setOfflineStatus(null);
+    try {
+      const { blob, trackCount, audioCount } = await exportLibraryToBackupBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = buildBackupFileName();
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      const msg = `Saved backup file with ${trackCount} tracks & ${audioCount} audio files (${formatFileSize(blob.size)}).`;
+      setOfflineStatus(msg);
+      onToast(msg, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not create backup file.';
+      setOfflineStatus(msg);
+      onToast(msg, 'error');
+    } finally {
+      setOfflineBusy(false);
+    }
+  };
+
+  const handleImportOfflineBackup = async (file: File) => {
+    setOfflineBusy(true);
+    setOfflineStatus(null);
+    try {
+      const text = await file.text();
+      const res = await importLibraryFromBackupJson(text);
+      await onReloadLibrary();
+      const msg =
+        res.restoredTracks === 0 && res.restoredAudioFiles === 0
+          ? `All ${res.skippedExisting} tracks from that backup are already in your app.`
+          : `Restored ${res.restoredTracks} track(s) and ${res.restoredAudioFiles} audio file(s) safely.`;
+      setOfflineStatus(msg);
+      onToast(msg, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not restore backup file.';
+      setOfflineStatus(msg);
+      onToast(msg, 'error');
+    } finally {
+      setOfflineBusy(false);
+      if (backupFileInputRef.current) backupFileInputRef.current.value = '';
+    }
   };
 
   const performBackupTracks = async (targets: SlokaEntry[], freeLocalAfter: boolean) => {
@@ -810,7 +871,7 @@ export function GoogleDriveModal({
                   id="google-drive-modal-title"
                   className="font-display text-xl font-semibold text-ink"
                 >
-                  Google Drive Storage & Backup
+                  Backup, Restore &amp; Drive Sync
                 </h2>
                 <p className="text-xs text-muted">
                   Folder: <span className="font-medium text-ink">{APP_DRIVE_FOLDER_NAME}</span>
@@ -820,15 +881,67 @@ export function GoogleDriveModal({
             <button
               type="button"
               onClick={onClose}
-              disabled={Boolean(busyMessage)}
-              aria-label="Close Google Drive dialog"
+              disabled={Boolean(busyMessage) || offlineBusy}
+              aria-label="Close backup and Google Drive dialog"
               className="rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-ink"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-6">
+          <div className="flex-1 space-y-5 overflow-y-auto p-5 sm:p-6">
+            {/* Offline Device Backup File (Always works inside Android APK) */}
+            <section
+              aria-labelledby="offline-backup-heading"
+              className="rounded-2xl border border-[var(--accent-saffron)]/35 bg-saffron-soft/65 p-4"
+            >
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <h3 id="offline-backup-heading" className="text-sm font-semibold text-ink">
+                    Offline Backup File (Recommended for Android APK)
+                  </h3>
+                  <p className="mt-0.5 text-xs text-muted">
+                    Save all audio files, categories, lyrics, and order into one file before installing a new APK. Restoring merges safely without deleting existing tracks.
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={offlineBusy || Boolean(busyMessage)}
+                    onClick={() => void handleSaveOfflineBackup()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-saffron px-3.5 text-xs font-semibold text-white transition-colors hover:bg-saffron-hover disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Save Backup File</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={offlineBusy || Boolean(busyMessage)}
+                    onClick={() => backupFileInputRef.current?.click()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 text-xs font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-50"
+                  >
+                    <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Restore Backup File</span>
+                  </button>
+                  <input
+                    ref={backupFileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleImportOfflineBackup(f);
+                    }}
+                  />
+                </div>
+              </div>
+              {offlineStatus && (
+                <p role="status" className="mt-2.5 text-xs font-medium text-ink">
+                  {offlineStatus}
+                </p>
+              )}
+            </section>
+
             {isCheckingAuth ? (
               <div className="py-12 text-center text-sm text-muted">
                 Checking Google Drive connection...

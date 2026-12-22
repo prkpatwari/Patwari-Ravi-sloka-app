@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Library, Power, Scissors, Sliders } from 'lucide-react';
+import { BookOpen, GraduationCap, Library, Power, Scissors, Sliders } from 'lucide-react';
 import { AudioLabView } from './components/AudioLabView';
 import { BottomMiniPlayer } from './components/BottomMiniPlayer';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
@@ -15,6 +15,7 @@ import { NowPlayingSheet } from './components/NowPlayingSheet';
 import { SoundStudioView } from './components/SoundStudioView';
 import { TopBar } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
+import { VedicGuruView } from './components/VedicGuruView';
 import { WallpaperModal, type WallpaperViewItem } from './components/WallpaperModal';
 import { audioEngine } from './services/audioEngine';
 import {
@@ -30,11 +31,13 @@ import {
   getStorageUsageEstimate,
   importNewSlokaFromDrive,
   initializeAndLoadLibrary,
+  loadAllLibraryRecords,
   loadAllWallpapers,
   offloadLocalAudioKeepDriveRef,
   persistCategoryOrder,
   persistQueueOrder,
   removeBookmarkFromSloka,
+  requestPersistentStorage,
   restoreAudioBlobForSloka,
   saveCustomCategories,
   saveHiddenDefaultCategories,
@@ -325,6 +328,7 @@ export default function App() {
   // Initial IndexedDB load
   useEffect(() => {
     let mounted = true;
+    void requestPersistentStorage();
     initializeAndLoadLibrary()
       .then(({ slokas: loadedSlokas, audioFiles: loadedAudio, customCategories: cats, hiddenDefaultCategories: hiddenDefaults }) => {
         if (!mounted) return;
@@ -982,6 +986,56 @@ export default function App() {
     return failures;
   };
 
+  const handleSaveTrimmedLoopCopy = async (input: {
+    file: File;
+    title: string;
+    category: SlokaCategory;
+    sourceSloka: SlokaEntry;
+    startSec: number;
+    endSec: number;
+    copyLyrics: boolean;
+  }): Promise<{ slokaId: string; title: string } | null> => {
+    try {
+      const nextBaseOrder = slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
+      const categoryOrder = getNextCategoryOrder(slokas, input.category);
+
+      const created = await createSlokaWithAudio({
+        file: input.file,
+        title: input.title,
+        category: input.category,
+        queueOrder: nextBaseOrder,
+        categoryOrder,
+      });
+
+      const rangeNote = `Trimmed from "${input.sourceSloka.title}" (${formatTime(input.startSec)}–${formatTime(input.endSec)})`;
+      const patch = input.copyLyrics
+        ? {
+            source: rangeNote,
+            telugu: input.sourceSloka.telugu,
+            sanskrit: input.sourceSloka.sanskrit,
+            transliteration: input.sourceSloka.transliteration,
+            meaning: input.sourceSloka.meaning,
+          }
+        : {
+            source: rangeNote,
+          };
+
+      const { sloka: enrichedSloka } = await updateSlokaRecord(created.sloka.id, patch);
+      const nextAudio = [...audioFiles, created.audio];
+      // Append the new clip while keeping the original sloka active and untouched
+      setSlokas((prev) => [...prev, enrichedSloka]);
+      setAudioFiles(nextAudio);
+      void refreshStorage(nextAudio);
+      showToast(`Saved "${enrichedSloka.title}" — original audio untouched`, 'success');
+      return { slokaId: enrichedSloka.id, title: enrichedSloka.title };
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Could not save trimmed loop copy to Library.';
+      showToast(msg, 'error');
+      return null;
+    }
+  };
+
   const handleSaveTrimmedToAllCategories = async (item: {
     file: File;
     title: string;
@@ -1522,21 +1576,16 @@ export default function App() {
         storageInfo={storageInfo}
         darkMode={darkMode}
         hasActiveWallpaper={Boolean(activeWallpaper)}
-        hasDriveBackups={slokas.some((s) => Boolean(s.driveFileId))}
-        hasActiveCelebration={Boolean(activeCelebration)}
         onToggleDarkMode={() => setDarkMode((p) => !p)}
-        onOpenCelebrations={() => setCelebrationsOpen(true)}
-        onOpenDrive={() => handleOpenDrive('backup')}
         onOpenWallpapers={() => setWallpaperOpen(true)}
         onOpenUpload={() => handleOpenUploadForCategory()}
-        onExitApp={() => setExitConfirmOpen(true)}
         onGoHome={() => {
           setActiveTab('library');
           if (activeTab === 'library') triggerCelebration('diwali');
         }}
       />
 
-      {/* Primary 4-Tab Workspace Navigation */}
+      {/* Primary 5-Tab Workspace Navigation */}
       <nav
         aria-label="Workspace sections"
         className="border-b border-line bg-surface"
@@ -1546,6 +1595,7 @@ export default function App() {
             [
               { id: 'library', label: 'Library', Icon: Library },
               { id: 'learn', label: 'Learn & Lyrics', Icon: BookOpen },
+              { id: 'vedic', label: 'Vedic Guru', Icon: GraduationCap },
               { id: 'sound', label: 'Sound Studio', Icon: Sliders },
               { id: 'lab', label: 'Audio Lab', Icon: Scissors },
             ] as Array<{ id: AppTab; label: string; Icon: typeof Library }>
@@ -1575,7 +1625,7 @@ export default function App() {
         </div>
       </nav>
 
-      <main className="mx-auto max-w-[1360px] px-4 pt-5 pb-24 sm:px-6 sm:pt-6">
+      <main className="mx-auto max-w-[1360px] px-4 pt-5 pb-36 sm:px-6 sm:pt-6">
         {loading ? (
           <div className="rounded-2xl border border-line bg-surface p-10 text-center text-sm text-muted">
             Loading your sloka library...
@@ -1634,6 +1684,7 @@ export default function App() {
           <LearnLyricsView
             sloka={activeSloka}
             audio={activeAudio}
+            availableCategories={availableCategories}
             isPlaying={isPlaying}
             currentTime={currentTime}
             duration={duration}
@@ -1693,9 +1744,19 @@ export default function App() {
               setSlokas((prev) => prev.map((s) => (s.id === id ? sloka : s)));
               showToast('Notes saved', 'success');
             }}
+            onSaveTrimmedLoopCopy={handleSaveTrimmedLoopCopy}
+            onOpenSloka={(slokaId) => {
+              setLoopA(null);
+              setLoopB(null);
+              setActiveSlokaId(slokaId);
+              showToast('Opened saved trimmed clip', 'info');
+            }}
             onOpenEdit={(sloka) => setEditingSloka(sloka)}
             onOpenUpload={() => setUploadOpen(true)}
+            onToast={showToast}
           />
+        ) : activeTab === 'vedic' ? (
+          <VedicGuruView onToast={showToast} />
         ) : activeTab === 'sound' ? (
           <SoundStudioView
             soundSettings={soundSettings}
@@ -1737,10 +1798,17 @@ export default function App() {
         japaDone={japaDone}
         soundSettings={soundSettings}
         sleepRemainingSec={sleepRemainingSec}
+        storageBytes={storageInfo.blobBytes}
+        hasDriveBackups={slokas.some((s) => Boolean(s.driveFileId))}
+        cloudOnlyCount={slokas.filter((s) => s.cloudOnly && s.driveFileId && !s.audioId).length}
+        hasActiveCelebration={Boolean(activeCelebration)}
         onTogglePlay={() => void handleTogglePlay()}
         onPrev={() => void handleStepTrack(-1)}
         onNext={() => void handleStepTrack(1)}
         onExpand={() => setNowPlayingOpen(true)}
+        onOpenDrive={() => handleOpenDrive('backup')}
+        onOpenCelebrations={() => setCelebrationsOpen(true)}
+        onExitApp={() => setExitConfirmOpen(true)}
         queueContext={queueContext}
       />
 
@@ -1827,6 +1895,22 @@ export default function App() {
         onRestoreExistingSloka={handleRestoreExistingSloka}
         onImportNewFromDrive={handleImportNewFromDrive}
         onMergeCustomCategories={handleMergeCustomCategories}
+        onReloadLibrary={async () => {
+          const {
+            slokas: nextSlokas,
+            audioFiles: nextAudio,
+            customCategories: nextCats,
+            hiddenDefaultCategories: nextHidden,
+          } = await loadAllLibraryRecords();
+          setSlokas(nextSlokas);
+          setAudioFiles(nextAudio);
+          setCustomCategories(mergeCustomCategories(DEFAULT_CATEGORIES, nextCats, nextSlokas));
+          setHiddenDefaultCategories(nextHidden);
+          if (!activeSlokaId && nextSlokas.length > 0) {
+            setActiveSlokaId(nextSlokas[0].id);
+          }
+          void refreshStorage(nextAudio);
+        }}
         onToast={showToast}
       />
 
@@ -1919,7 +2003,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-lg px-4 py-2 text-xs font-medium text-white shadow-lg ${
+          className={`fixed bottom-28 left-1/2 z-50 -translate-x-1/2 rounded-lg px-4 py-2 text-xs font-medium text-white shadow-lg ${
             toast.tone === 'error'
               ? 'bg-red-700'
               : toast.tone === 'warning'

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
   BookmarkPlus,
+  Check,
+  Download,
   Minus,
   Pause,
   Pencil,
@@ -10,20 +12,27 @@ import {
   Repeat1,
   RotateCcw,
   RotateCw,
+  Scissors,
   Trash2,
+  X,
 } from 'lucide-react';
+import { trimStoredAudioRangeToWav } from '../services/audioTrimService';
 import type {
   AudioFileSummary,
   LearningStatus,
+  SlokaCategory,
   SlokaEntry,
   SoundSettings,
+  ToastNotice,
 } from '../types/sloka';
 import {
   clampSelection,
   formatPreciseTime,
+  makeLoopClipTitle,
   parseTimeInput,
 } from '../utils/audioLabUtils';
 import {
+  DEFAULT_CATEGORIES,
   formatFileSize,
   formatTime,
   JAPA_TARGETS,
@@ -35,6 +44,7 @@ import { WaveformScrubber } from './WaveformScrubber';
 interface LearnLyricsViewProps {
   sloka: SlokaEntry | null;
   audio: AudioFileSummary | null;
+  availableCategories?: string[];
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -56,8 +66,19 @@ interface LearnLyricsViewProps {
   onAddBookmark: (slokaId: string, label: string, timeSec: number) => void;
   onRemoveBookmark: (slokaId: string, bookmarkId: string) => void;
   onSaveNotes: (slokaId: string, notes: string) => void;
+  onSaveTrimmedLoopCopy: (input: {
+    file: File;
+    title: string;
+    category: SlokaCategory;
+    sourceSloka: SlokaEntry;
+    startSec: number;
+    endSec: number;
+    copyLyrics: boolean;
+  }) => Promise<{ slokaId: string; title: string } | null>;
+  onOpenSloka: (slokaId: string) => void;
   onOpenEdit: (sloka: SlokaEntry) => void;
   onOpenUpload: () => void;
+  onToast: (message: string, tone?: ToastNotice['tone']) => void;
 }
 
 type ScriptChoice = 'all' | 'telugu' | 'devanagari' | 'english';
@@ -65,6 +86,7 @@ type ScriptChoice = 'all' | 'telugu' | 'devanagari' | 'english';
 export function LearnLyricsView({
   sloka,
   audio,
+  availableCategories,
   isPlaying,
   currentTime,
   duration,
@@ -86,8 +108,11 @@ export function LearnLyricsView({
   onAddBookmark,
   onRemoveBookmark,
   onSaveNotes,
+  onSaveTrimmedLoopCopy,
+  onOpenSloka,
   onOpenEdit,
   onOpenUpload,
+  onToast,
 }: LearnLyricsViewProps) {
   const [scriptView, setScriptView] = useState<ScriptChoice>('all');
   const [textScale, setTextScale] = useState(1);
@@ -100,6 +125,20 @@ export function LearnLyricsView({
   const [endInput, setEndInput] = useState('0:00.00');
   const [loopError, setLoopError] = useState<string | null>(null);
 
+  // Non-destructive Trim & Save Copy panel state
+  const [trimPanelOpen, setTrimPanelOpen] = useState(false);
+  const [clipTitle, setClipTitle] = useState('');
+  const [clipCategory, setClipCategory] = useState<SlokaCategory>('Daily Chants');
+  const [clipSmoothFades, setClipSmoothFades] = useState(true);
+  const [clipCopyLyrics, setClipCopyLyrics] = useState(true);
+  const [trimBusy, setTrimBusy] = useState(false);
+  const [savedClipInfo, setSavedClipInfo] = useState<{ slokaId: string; title: string } | null>(null);
+
+  const categoryChoices =
+    availableCategories && availableCategories.length > 0
+      ? availableCategories
+      : DEFAULT_CATEGORIES;
+
   const resolvedDuration = duration > 0 ? duration : audio?.durationSec ?? 0;
 
   useEffect(() => {
@@ -107,7 +146,12 @@ export function LearnLyricsView({
     setBookmarkLabel('');
     setNotesSaved(false);
     setLoopError(null);
-  }, [sloka?.id, sloka?.notes]);
+    setTrimPanelOpen(false);
+    setSavedClipInfo(null);
+    if (sloka) {
+      setClipCategory(sloka.category);
+    }
+  }, [sloka?.id, sloka?.notes, sloka?.category]);
 
   // Keep input boxes synced whenever loopA/loopB or active track changes
   useEffect(() => {
@@ -210,6 +254,113 @@ export function LearnLyricsView({
     const clamped = clampSelection(parsedStart, parsedEnd, resolvedDuration, 'start');
     setLoopError(null);
     onApplyLoopRange(clamped.startSec, clamped.endSec, true);
+  };
+
+  const resolveTrimRange = (): { startSec: number; endSec: number } | null => {
+    if (!audio || resolvedDuration <= 0) return null;
+    const parsedStart = parseTimeInput(startInput);
+    const parsedEnd = parseTimeInput(endInput);
+    if (parsedStart === null || parsedEnd === null) {
+      setLoopError('Enter valid Start and End times (e.g. 2.0 or 0:02.00).');
+      return null;
+    }
+    if (parsedEnd <= parsedStart) {
+      setLoopError('End time must be after Start time.');
+      return null;
+    }
+    return clampSelection(parsedStart, parsedEnd, resolvedDuration, 'start');
+  };
+
+  const handleOpenTrimPanel = () => {
+    const range = resolveTrimRange();
+    if (!range) return;
+    setLoopError(null);
+    setSavedClipInfo(null);
+    setClipTitle(makeLoopClipTitle(sloka.title, range.startSec, range.endSec));
+    setClipCategory(sloka.category);
+    setTrimPanelOpen((prev) => !prev);
+  };
+
+  const handleSaveLoopCopy = async () => {
+    if (!audio) return;
+    const range = resolveTrimRange();
+    if (!range) return;
+    const finalTitle = clipTitle.trim();
+    if (!finalTitle) {
+      setLoopError('Enter a name for the trimmed clip before saving.');
+      return;
+    }
+
+    setLoopError(null);
+    setTrimBusy(true);
+    try {
+      const trimmed = await trimStoredAudioRangeToWav({
+        audioId: audio.id,
+        baseTitle: finalTitle,
+        startSec: range.startSec,
+        endSec: range.endSec,
+        smoothFades: clipSmoothFades,
+      });
+
+      const saved = await onSaveTrimmedLoopCopy({
+        file: trimmed.file,
+        title: finalTitle,
+        category: clipCategory,
+        sourceSloka: sloka,
+        startSec: trimmed.startSec,
+        endSec: trimmed.endSec,
+        copyLyrics: clipCopyLyrics,
+      });
+
+      if (saved) {
+        setSavedClipInfo(saved);
+        setTrimPanelOpen(false);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not trim and save this portion.';
+      setLoopError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setTrimBusy(false);
+    }
+  };
+
+  const handleDownloadLoopWav = async () => {
+    if (!audio) return;
+    const range = resolveTrimRange();
+    if (!range) return;
+    const baseName = clipTitle.trim() || makeLoopClipTitle(sloka.title, range.startSec, range.endSec);
+
+    setLoopError(null);
+    setTrimBusy(true);
+    try {
+      const trimmed = await trimStoredAudioRangeToWav({
+        audioId: audio.id,
+        baseTitle: baseName,
+        startSec: range.startSec,
+        endSec: range.endSec,
+        smoothFades: clipSmoothFades,
+      });
+
+      const url = URL.createObjectURL(trimmed.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = trimmed.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+      onToast(
+        `Downloaded "${trimmed.fileName}" (${formatFileSize(trimmed.blob.size)}) — original kept intact`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not export trimmed WAV file.';
+      setLoopError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setTrimBusy(false);
+    }
   };
 
   const LoopIcon = soundSettings.loopMode === 'one' ? Repeat1 : Repeat;
@@ -571,6 +722,20 @@ export function LearnLyricsView({
                     <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
                     {hasActiveLoop && isPlaying ? 'Restart Loop' : 'Loop & Listen'}
                   </button>
+                  <button
+                    type="button"
+                    data-testid="learn-trim-save-toggle"
+                    onClick={handleOpenTrimPanel}
+                    disabled={sectionLengthSec <= 0}
+                    className={`inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-45 lg:flex-initial ${
+                      trimPanelOpen
+                        ? 'border-saffron bg-saffron-soft text-saffron'
+                        : 'border-line bg-surface text-ink hover:bg-canvas'
+                    }`}
+                  >
+                    <Scissors className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                    Trim &amp; Save Copy
+                  </button>
                   {(loopA !== null || loopB !== null) && (
                     <button
                       type="button"
@@ -585,6 +750,145 @@ export function LearnLyricsView({
                   )}
                 </div>
               </div>
+
+              {/* Inline Non-Destructive Trim & Save Copy Panel */}
+              {trimPanelOpen && (
+                <div
+                  data-testid="learn-trim-save-panel"
+                  className="mt-3.5 rounded-xl border border-line bg-surface p-4"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-ink">
+                        Save trimmed portion ({formatPreciseTime(effectiveStart)} – {formatPreciseTime(effectiveEnd)} · {sectionLengthSec.toFixed(2)}s)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-muted">
+                        Your original audio stays completely untouched. A separate trimmed copy will be saved as WAV.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTrimPanelOpen(false)}
+                      aria-label="Close trim and save panel"
+                      className="rounded-lg p-1 text-muted hover:bg-subtle hover:text-ink"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <label
+                        htmlFor="learn-trim-clip-title"
+                        className="block text-[11px] font-medium text-muted"
+                      >
+                        New Clip Title
+                      </label>
+                      <input
+                        id="learn-trim-clip-title"
+                        data-testid="learn-trim-clip-title"
+                        type="text"
+                        value={clipTitle}
+                        onChange={(e) => setClipTitle(e.target.value)}
+                        placeholder="e.g. Sri Rudram (Loop 0:12–0:28)"
+                        className="mt-1 w-full rounded-lg border border-line bg-subtle px-3 py-2 text-xs font-medium text-ink focus:bg-surface"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="learn-trim-clip-category"
+                        className="block text-[11px] font-medium text-muted"
+                      >
+                        Save to Category
+                      </label>
+                      <select
+                        id="learn-trim-clip-category"
+                        value={clipCategory}
+                        onChange={(e) => setClipCategory(e.target.value as SlokaCategory)}
+                        className="mt-1 w-full rounded-lg border border-line bg-subtle px-3 py-2 text-xs font-medium text-ink focus:bg-surface"
+                      >
+                        {categoryChoices.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-ink">
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={clipSmoothFades}
+                        onChange={(e) => setClipSmoothFades(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[var(--accent-saffron)]"
+                      />
+                      <span>Smooth fade in/out for seamless loops</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={clipCopyLyrics}
+                        onChange={(e) => setClipCopyLyrics(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-[var(--accent-saffron)]"
+                      />
+                      <span>Include Telugu &amp; Sanskrit lyrics with clip</span>
+                    </label>
+                  </div>
+
+                  <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="learn-trim-confirm-save"
+                      onClick={() => void handleSaveLoopCopy()}
+                      disabled={trimBusy}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-saffron px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-saffron-hover disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      {trimBusy ? 'Saving Copy…' : 'Save Copy to Library'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="learn-trim-download-wav"
+                      onClick={() => void handleDownloadLoopWav()}
+                      disabled={trimBusy}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:bg-subtle disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      Download WAV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTrimPanelOpen(false)}
+                      disabled={trimBusy}
+                      className="rounded-lg px-3 py-2 text-xs font-medium text-muted hover:text-ink disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Saved Clip Confirmation Banner (keeps user safely on the original track) */}
+              {savedClipInfo && (
+                <div
+                  data-testid="learn-trim-saved-banner"
+                  className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-saffron-soft/70 px-3 py-2 text-xs"
+                >
+                  <span className="font-medium text-ink">
+                    Saved <strong>{savedClipInfo.title}</strong> as a separate copy. Original audio is unchanged.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSloka(savedClipInfo.slokaId)}
+                    className="font-semibold text-saffron underline underline-offset-2 hover:text-saffron-hover"
+                  >
+                    Open Saved Clip
+                  </button>
+                </div>
+              )}
 
               {loopError && (
                 <p
@@ -607,7 +911,7 @@ export function LearnLyricsView({
           >
             {(
               [
-                { id: 'all', label: 'All Scripts' },
+                { id: 'all', label: 'Telugu + Sloka' },
                 { id: 'telugu', label: 'తెలుగు' },
                 { id: 'devanagari', label: 'देवनागरी' },
                 { id: 'english', label: 'English' },
@@ -619,7 +923,7 @@ export function LearnLyricsView({
                 type="button"
                 aria-selected={scriptView === opt.id}
                 onClick={() => setScriptView(opt.id)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                   scriptView === opt.id
                     ? 'bg-surface text-ink shadow-sm'
                     : 'text-muted hover:text-ink'
@@ -651,30 +955,115 @@ export function LearnLyricsView({
           </div>
         </div>
 
-        {/* Script Content */}
+        {/* Script Content — Telugu displayed together alongside the Sanskrit sloka */}
         {sloka.telugu || sloka.sanskrit || sloka.transliteration || sloka.meaning ? (
           <div className="mt-4 space-y-5 rounded-xl bg-subtle px-5 py-6 sm:px-7">
-            {(scriptView === 'all' || scriptView === 'telugu') && sloka.telugu && (
-              <div>
-                <p className="text-[11px] font-medium text-muted">Telugu</p>
-                <p className={`font-telugu mt-1 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}>
-                  {sloka.telugu}
-                </p>
+            {scriptView === 'all' && (sloka.telugu || sloka.sanskrit) && (
+              <div
+                data-testid="learn-telugu-sloka-pair"
+                className="grid grid-cols-1 gap-6 lg:grid-cols-2 lg:gap-8"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-saffron">Telugu Lyrics</p>
+                  {sloka.telugu ? (
+                    <p
+                      data-testid="learn-telugu-text"
+                      className={`font-telugu mt-2 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}
+                    >
+                      {sloka.telugu}
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-sm text-muted">
+                      Telugu lyrics are not added for this track yet.{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenEdit(sloka)}
+                        className="font-semibold text-saffron underline underline-offset-2"
+                      >
+                        Add Telugu Lyrics
+                      </button>
+                    </p>
+                  )}
+                </div>
+
+                <div className="min-w-0 border-t border-line pt-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-8">
+                  <p className="text-xs font-semibold text-muted">Sanskrit Sloka</p>
+                  {sloka.sanskrit ? (
+                    <p
+                      data-testid="learn-sanskrit-text"
+                      className={`font-devanagari mt-2 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}
+                    >
+                      {sloka.sanskrit}
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-sm text-muted">
+                      Sanskrit sloka text is not added yet.{' '}
+                      <button
+                        type="button"
+                        onClick={() => onOpenEdit(sloka)}
+                        className="font-semibold text-saffron underline underline-offset-2"
+                      >
+                        Add Sloka Text
+                      </button>
+                    </p>
+                  )}
+                </div>
               </div>
             )}
 
-            {(scriptView === 'all' || scriptView === 'devanagari') && sloka.sanskrit && (
-              <div className={scriptView === 'all' && sloka.telugu ? 'border-t border-line pt-4' : ''}>
-                <p className="text-[11px] font-medium text-muted">Devanagari</p>
-                <p className={`font-devanagari mt-1 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}>
-                  {sloka.sanskrit}
-                </p>
+            {scriptView === 'telugu' && (
+              <div>
+                <p className="text-xs font-semibold text-saffron">Telugu Lyrics</p>
+                {sloka.telugu ? (
+                  <p
+                    data-testid="learn-telugu-text"
+                    className={`font-telugu mt-2 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}
+                  >
+                    {sloka.telugu}
+                  </p>
+                ) : (
+                  <p className="mt-2 text-sm text-muted">
+                    No Telugu lyrics saved for this track yet.{' '}
+                    <button
+                      type="button"
+                      onClick={() => onOpenEdit(sloka)}
+                      className="font-semibold text-saffron underline underline-offset-2"
+                    >
+                      Add Telugu Lyrics
+                    </button>
+                  </p>
+                )}
+              </div>
+            )}
+
+            {scriptView === 'devanagari' && (
+              <div>
+                <p className="text-xs font-semibold text-muted">Sanskrit Sloka</p>
+                {sloka.sanskrit ? (
+                  <p
+                    data-testid="learn-sanskrit-text"
+                    className={`font-devanagari mt-2 whitespace-pre-line font-semibold text-ink ${scriptSizeClass}`}
+                  >
+                    {sloka.sanskrit}
+                  </p>
+                ) : (
+                  <p className="mt-2 text-sm text-muted">
+                    No Sanskrit Devanagari text saved yet.{' '}
+                    <button
+                      type="button"
+                      onClick={() => onOpenEdit(sloka)}
+                      className="font-semibold text-saffron underline underline-offset-2"
+                    >
+                      Add Sloka Text
+                    </button>
+                  </p>
+                )}
               </div>
             )}
 
             {(scriptView === 'all' || scriptView === 'english') && sloka.transliteration && (
               <div className={scriptView === 'all' && (sloka.telugu || sloka.sanskrit) ? 'border-t border-line pt-4' : ''}>
-                <p className="text-[11px] font-medium text-muted">Transliteration</p>
+                <p className="text-xs font-semibold text-muted">Transliteration</p>
                 <p className="mt-1 whitespace-pre-line text-base leading-relaxed italic text-ink">
                   {sloka.transliteration}
                 </p>
@@ -683,7 +1072,7 @@ export function LearnLyricsView({
 
             {sloka.meaning && (
               <div className="border-t border-line pt-4">
-                <p className="text-[11px] font-medium text-muted">Meaning</p>
+                <p className="text-xs font-semibold text-muted">Meaning</p>
                 <p className="mt-1 max-w-[68ch] text-sm leading-relaxed text-muted">
                   {sloka.meaning}
                 </p>
