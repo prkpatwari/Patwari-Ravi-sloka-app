@@ -7,6 +7,7 @@ import {
   Play,
   Repeat,
   Repeat1,
+  Share2,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -56,6 +57,7 @@ interface NowPlayingSheetProps {
   onChangeSleepMode: (mode: SleepTimerMode) => void;
   onAddBookmark: (slokaId: string, label: string, timeSec: number) => void;
   onOpenEdit: (sloka: SlokaEntry) => void;
+  onOpenAudioActions?: (sloka: SlokaEntry, audio: AudioFileSummary) => void;
 }
 
 export function NowPlayingSheet({
@@ -87,6 +89,7 @@ export function NowPlayingSheet({
   onChangeSleepMode,
   onAddBookmark,
   onOpenEdit,
+  onOpenAudioActions,
 }: NowPlayingSheetProps) {
   const [bmLabel, setBmLabel] = useState('');
 
@@ -128,15 +131,29 @@ export function NowPlayingSheet({
             Minimize
           </button>
           <span className="text-xs font-medium text-muted">Now Playing</span>
-          <button
-            type="button"
-            onClick={() => onOpenEdit(sloka)}
-            aria-label={`Edit ${sloka.title}`}
-            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:bg-subtle"
-          >
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            Edit
-          </button>
+          <div className="flex items-center gap-1.5">
+            {audio && onOpenAudioActions && (
+              <button
+                type="button"
+                data-testid="now-playing-share-save"
+                onClick={() => onOpenAudioActions(sloka, audio)}
+                aria-label={`Save or share ${sloka.title}`}
+                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink hover:bg-saffron-soft hover:text-saffron"
+              >
+                <Share2 className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                Save / Share
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenEdit(sloka)}
+              aria-label={`Edit ${sloka.title}`}
+              className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:bg-subtle"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              Edit
+            </button>
+          </div>
         </div>
 
         {/* Title & Verse Preview */}

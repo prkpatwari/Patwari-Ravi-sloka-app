@@ -13,11 +13,13 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
+  Share2,
   Trash2,
   X,
 } from 'lucide-react';
 import { trimStoredAudioRangeToWav } from '../services/audioTrimService';
 import { saveAudioToDownloads } from '../services/deviceFileSave';
+import type { AudioActionsTarget } from './AudioFileActionsMenu';
 import type {
   AudioFileSummary,
   LearningStatus,
@@ -78,6 +80,7 @@ interface LearnLyricsViewProps {
   }) => Promise<{ slokaId: string; title: string } | null>;
   onOpenSloka: (slokaId: string) => void;
   onOpenEdit: (sloka: SlokaEntry) => void;
+  onOpenAudioActions: (target: AudioActionsTarget) => void;
   onOpenUpload: () => void;
   onToast: (message: string, tone?: ToastNotice['tone']) => void;
 }
@@ -112,6 +115,7 @@ export function LearnLyricsView({
   onSaveTrimmedLoopCopy,
   onOpenSloka,
   onOpenEdit,
+  onOpenAudioActions,
   onOpenUpload,
   onToast,
 }: LearnLyricsViewProps) {
@@ -365,6 +369,39 @@ export function LearnLyricsView({
     }
   };
 
+  const handleShareOrSaveTrimmed = async () => {
+    if (!audio) return;
+    const range = resolveTrimRange();
+    if (!range) return;
+    const baseName =
+      clipTitle.trim() || makeLoopClipTitle(sloka.title, range.startSec, range.endSec);
+
+    setLoopError(null);
+    setTrimBusy(true);
+    try {
+      const trimmed = await trimStoredAudioRangeToWav({
+        audioId: audio.id,
+        baseTitle: baseName,
+        startSec: range.startSec,
+        endSec: range.endSec,
+        smoothFades: clipSmoothFades,
+      });
+      onOpenAudioActions({
+        directBlob: trimmed.blob,
+        title: baseName,
+        fileName: trimmed.fileName,
+        formatLabel: 'WAV',
+        sizeBytes: trimmed.blob.size,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not prepare trimmed WAV file.';
+      setLoopError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setTrimBusy(false);
+    }
+  };
+
   const LoopIcon = soundSettings.loopMode === 'one' ? Repeat1 : Repeat;
   const japaReadout =
     soundSettings.japaTarget === -1
@@ -445,6 +482,25 @@ export function LearnLyricsView({
               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
               Edit Lyrics
             </button>
+            {audio && (
+              <button
+                type="button"
+                data-testid="learn-share-save-btn"
+                onClick={() =>
+                  onOpenAudioActions({
+                    audioId: audio.id,
+                    title: sloka.title,
+                    fileName: audio.originalName || `${sloka.title}.${audio.formatLabel.toLowerCase()}`,
+                    formatLabel: audio.formatLabel,
+                    sizeBytes: audio.sizeBytes,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink hover:bg-saffron-soft hover:text-saffron"
+              >
+                <Share2 className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                Save / Share
+              </button>
+            )}
           </div>
         </div>
 
@@ -870,6 +926,16 @@ export function LearnLyricsView({
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       Download to Downloads
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="learn-trim-share-save"
+                      onClick={() => void handleShareOrSaveTrimmed()}
+                      disabled={trimBusy}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink transition-colors hover:bg-saffron-soft hover:text-saffron disabled:opacity-50"
+                    >
+                      <Share2 className="h-3.5 w-3.5 text-saffron" aria-hidden="true" />
+                      Save to Folder / Share
                     </button>
                     <button
                       type="button"

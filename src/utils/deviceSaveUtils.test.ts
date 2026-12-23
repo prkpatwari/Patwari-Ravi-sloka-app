@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildTelegramShareUrl,
+  buildWhatsAppShareUrl,
   formatDeviceSaveMessage,
   getFileExtensionForPicker,
+  resolveAudioMimeType,
   sanitizeDeviceFilename,
 } from './deviceSaveUtils';
 
@@ -55,4 +58,18 @@ test('formatDeviceSaveMessage accurately describes where the file was saved', ()
     }),
     /Move it to Music/i
   );
+});
+
+test('resolveAudioMimeType and WhatsApp/Telegram share URLs format cleanly', () => {
+  assert.equal(resolveAudioMimeType('rudram.mp3', ''), 'audio/mpeg');
+  assert.equal(resolveAudioMimeType('clip.wav', 'application/octet-stream'), 'audio/wav');
+  assert.equal(resolveAudioMimeType('song.m4a', 'audio/mp4'), 'audio/mp4');
+
+  const wa = buildWhatsAppShareUrl('Om Namah Shivaya', 'om.mp3');
+  assert.ok(wa.startsWith('https://wa.me/?text='));
+  assert.ok(wa.includes(encodeURIComponent('Om Namah Shivaya')));
+
+  const tg = buildTelegramShareUrl('Sri Rudram', 'rudram.wav');
+  assert.ok(tg.startsWith('https://t.me/share/url?text='));
+  assert.ok(tg.includes(encodeURIComponent('Sri Rudram')));
 });

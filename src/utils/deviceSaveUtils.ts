@@ -74,3 +74,47 @@ export function formatDeviceSaveMessage(result: Omit<DeviceSaveResult, 'message'
   }
   return `Saved "${result.fileName}" to your device Downloads folder.`;
 }
+
+export type ShareChannel = 'whatsapp' | 'telegram' | 'system';
+
+/**
+ * Resolves a clean MIME type so WhatsApp, Telegram, and OS share sheets recognize
+ * the shared blob as a real audio file attachment.
+ */
+export function resolveAudioMimeType(fileName: string, existingMime?: string): string {
+  const cleanExisting = (existingMime ?? '').trim().toLowerCase();
+  if (cleanExisting.startsWith('audio/')) return cleanExisting;
+  const ext = getFileExtensionForPicker(fileName, existingMime);
+  switch (ext) {
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'wav':
+      return 'audio/wav';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'aac':
+      return 'audio/aac';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'opus':
+      return 'audio/opus';
+    case 'flac':
+      return 'audio/flac';
+    case 'webm':
+      return 'audio/webm';
+    default:
+      return 'audio/mpeg';
+  }
+}
+
+export function buildWhatsAppShareUrl(title: string, fileName: string): string {
+  const cleanTitle = title.trim() || fileName;
+  const message = `${cleanTitle} (${fileName})`;
+  return `https://wa.me/?text=${encodeURIComponent(message)}`;
+}
+
+export function buildTelegramShareUrl(title: string, fileName: string): string {
+  const cleanTitle = title.trim() || fileName;
+  const message = `${cleanTitle} (${fileName})`;
+  return `https://t.me/share/url?text=${encodeURIComponent(message)}`;
+}

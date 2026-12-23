@@ -1,9 +1,13 @@
 import {
+  buildTelegramShareUrl,
+  buildWhatsAppShareUrl,
   formatDeviceSaveMessage,
   getFileExtensionForPicker,
+  resolveAudioMimeType,
   sanitizeDeviceFilename,
   SLOKAS_FOLDER_NAME,
   type DeviceSaveResult,
+  type ShareChannel,
 } from '../utils/deviceSaveUtils';
 import { buildFolderZipBytes } from '../utils/zipBuilder';
 
@@ -531,5 +535,206 @@ export async function saveAllAudioFilesToSlokasFolder(
     count: uniqueItems.length,
     folderLabel: `${SLOKAS_FOLDER_NAME}.zip`,
     message: `Downloaded "${SLOKAS_FOLDER_NAME}.zip" with ${uniqueItems.length} audio ${uniqueItems.length === 1 ? 'file' : 'files'} inside the "${SLOKAS_FOLDER_NAME}" folder. Extract it into your device Music folder.`,
+  };
+}
+
+/**
+ * Saves an audio file to ANY user-chosen folder on the device with no default
+ * Music/Downloads restriction:
+ * 1) Uses showSaveFilePicker (no startIn restriction) when supported.
+ * 2) Otherwise tries showDirectoryPicker (no startIn restriction).
+ * 3) Falls back cleanly to a normal download on mobile/iframe browsers.
+ */
+export async function saveAudioToAnyFolder(
+  blob: Blob,
+  rawFileName: string
+): Promise<DeviceSaveResult> {
+  const fileName = sanitizeDeviceFilename(rawFileName, 'mp3');
+  const mime = resolveAudioMimeType(fileName, blob.type);
+  const ext = getFileExtensionForPicker(fileName, mime);
+  const win = getWin();
+
+  // 1) Save File Picker with NO startIn restriction so any folder can be picked
+  if (win && typeof win.showSaveFilePicker === 'function') {
+    try {
+      const fileHandle = await win.showSaveFilePicker({
+        suggestedName: fileName,
+        types: [
+          {
+            description: 'Audio File',
+            accept: { [mime]: [`.${ext}`] },
+          },
+        ],
+      });
+      const writable = await fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return {
+        status: 'saved',
+        method: 'picker',
+        target: 'downloads',
+        fileName,
+        folderLabel: 'selected folder',
+        message: `Saved "${fileName}" to your selected folder.`,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return {
+          status: 'cancelled',
+          method: 'picker',
+          target: 'downloads',
+          fileName,
+          folderLabel: 'selected folder',
+          message: `Save cancelled for "${fileName}".`,
+        };
+      }
+      // Blocked in iframe or unsupported — try directory picker next
+    }
+  }
+
+  // 2) Directory Picker with NO startIn restriction
+  if (win && typeof win.showDirectoryPicker === 'function') {
+    try {
+      const dirHandle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      const label = dirHandle.name || 'selected folder';
+      return {
+        status: 'saved',
+        method: 'directory',
+        target: 'downloads',
+        fileName,
+        folderLabel: label,
+        message: `Saved "${fileName}" directly to "${label}".`,
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return {
+          status: 'cancelled',
+          method: 'directory',
+          target: 'downloads',
+          fileName,
+          folderLabel: 'selected folder',
+          message: `Save cancelled for "${fileName}".`,
+        };
+      }
+      // fall through to standard download
+    }
+  }
+
+  // 3) Mobile / iframe fallback: download and remind user they can also Share → Save to Files
+  triggerBrowserDownload(blob, fileName);
+  return {
+    status: 'downloaded',
+    method: 'anchor',
+    target: 'downloads',
+    fileName,
+    folderLabel: 'Downloads',
+    message: `Downloaded "${fileName}" to Downloads. On mobile, you can also use Share Audio File → Save to Files to choose any folder.`,
+  };
+}
+
+export function canShareAudioFiles(): boolean {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+  if (typeof navigator.canShare !== 'function') return false;
+  try {
+    const probe = new File([new Uint8Array(1)], 'probe.mp3', { type: 'audio/mpeg' });
+    return navigator.canShare({ files: [probe] });
+  } catch {
+    return false;
+  }
+}
+
+export interface ShareAudioResult {
+  status: 'shared' | 'cancelled' | 'fallback_downloaded';
+  channel: ShareChannel;
+  fileName: string;
+  fallbackUrl?: string;
+  message: string;
+}
+
+/**
+ * Shares an actual audio File object to WhatsApp, Telegram, or any installed app
+ * via the OS Web Share API when supported. On browsers/iframes without file sharing,
+ * downloads the audio file cleanly and returns the direct WhatsApp/Telegram link so
+ * the user can open the chat app and attach the file immediately.
+ */
+export async function shareAudioFile(
+  blob: Blob,
+  rawFileName: string,
+  title: string,
+  channel: ShareChannel
+): Promise<ShareAudioResult> {
+  const fileName = sanitizeDeviceFilename(rawFileName, 'mp3');
+  const mime = resolveAudioMimeType(fileName, blob.type);
+  const file = new File([blob], fileName, { type: mime });
+  const shareText = title.trim() ? `${title.trim()} (${fileName})` : fileName;
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    const canAttach =
+      typeof navigator.canShare === 'function'
+        ? (() => {
+            try {
+              return navigator.canShare({ files: [file] });
+            } catch {
+              return false;
+            }
+          })()
+        : false;
+
+    if (canAttach) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: title.trim() || fileName,
+          text: shareText,
+        });
+        return {
+          status: 'shared',
+          channel,
+          fileName,
+          message:
+            channel === 'whatsapp'
+              ? `Shared "${fileName}" — pick WhatsApp to send the audio file.`
+              : channel === 'telegram'
+              ? `Shared "${fileName}" — pick Telegram to send the audio file.`
+              : `Shared "${fileName}".`,
+        };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return {
+            status: 'cancelled',
+            channel,
+            fileName,
+            message: 'Sharing cancelled.',
+          };
+        }
+        // If share sheet failed/blocked (e.g. iframe), fall through to download + link fallback
+      }
+    }
+  }
+
+  // Fallback: download the audio file and provide safe HTTPS link to open WhatsApp/Telegram
+  triggerBrowserDownload(file, fileName);
+  const fallbackUrl =
+    channel === 'whatsapp'
+      ? buildWhatsAppShareUrl(title, fileName)
+      : channel === 'telegram'
+      ? buildTelegramShareUrl(title, fileName)
+      : undefined;
+
+  const channelLabel =
+    channel === 'whatsapp' ? 'WhatsApp' : channel === 'telegram' ? 'Telegram' : 'your app';
+
+  return {
+    status: 'fallback_downloaded',
+    channel,
+    fileName,
+    fallbackUrl,
+    message: fallbackUrl
+      ? `Downloaded "${fileName}". Tap Open ${channelLabel} below to attach and send the file.`
+      : `Downloaded "${fileName}" — attach it in ${channelLabel}.`,
   };
 }

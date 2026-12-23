@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Library, Power } from 'lucide-react';
+import { AudioFileActionsMenu, type AudioActionsTarget } from './components/AudioFileActionsMenu';
 import { BottomMiniPlayer } from './components/BottomMiniPlayer';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { ConfirmDeleteModal } from './components/ConfirmDeleteModal';
@@ -191,6 +192,7 @@ export default function App() {
   const [editingSloka, setEditingSloka] = useState<SlokaEntry | null>(null);
   const [deletingSloka, setDeletingSloka] = useState<SlokaEntry | null>(null);
   const [deletingCategory, setDeletingCategory] = useState<string | null>(null);
+  const [audioActionsTarget, setAudioActionsTarget] = useState<AudioActionsTarget | null>(null);
   const [savingSlokasFolder, setSavingSlokasFolder] = useState(false);
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [appExited, setAppExited] = useState(false);
@@ -1663,6 +1665,16 @@ export default function App() {
                   )
                 );
             }}
+            onOpenAudioActions={(sloka, audio) =>
+              setAudioActionsTarget({
+                audioId: audio.id,
+                title: sloka.title,
+                fileName:
+                  audio.originalName || `${sloka.title}.${audio.formatLabel.toLowerCase()}`,
+                formatLabel: audio.formatLabel,
+                sizeBytes: audio.sizeBytes,
+              })
+            }
             onSaveAllToSlokasFolder={() => void handleSaveAllToSlokasFolder()}
             savingSlokasFolder={savingSlokasFolder}
             onRequestDelete={(sloka) => setDeletingSloka(sloka)}
@@ -1747,6 +1759,7 @@ export default function App() {
               showToast('Opened saved trimmed clip', 'info');
             }}
             onOpenEdit={(sloka) => setEditingSloka(sloka)}
+            onOpenAudioActions={(target) => setAudioActionsTarget(target)}
             onOpenUpload={() => setUploadOpen(true)}
             onToast={showToast}
           />
@@ -1827,6 +1840,16 @@ export default function App() {
           showToast(`Bookmarked at ${formatTime(timeSec)}`, 'success');
         }}
         onOpenEdit={(sloka) => setEditingSloka(sloka)}
+        onOpenAudioActions={(sloka, audio) =>
+          setAudioActionsTarget({
+            audioId: audio.id,
+            title: sloka.title,
+            fileName:
+              audio.originalName || `${sloka.title}.${audio.formatLabel.toLowerCase()}`,
+            formatLabel: audio.formatLabel,
+            sizeBytes: audio.sizeBytes,
+          })
+        }
       />
 
       <UploadModal
@@ -1960,6 +1983,12 @@ export default function App() {
         nonce={activeCelebration?.nonce ?? 0}
         darkMode={darkMode}
         onComplete={() => setActiveCelebration(null)}
+      />
+
+      <AudioFileActionsMenu
+        target={audioActionsTarget}
+        onClose={() => setAudioActionsTarget(null)}
+        onToast={showToast}
       />
 
       {toast && (

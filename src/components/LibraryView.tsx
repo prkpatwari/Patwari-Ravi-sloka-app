@@ -15,6 +15,7 @@ import {
   Play,
   Plus,
   Search,
+  Share2,
   Star,
   Trash2,
   Upload,
@@ -60,6 +61,7 @@ interface LibraryViewProps {
   onOpenEdit: (sloka: SlokaEntry) => void;
   onDownloadAudio: (audioId: string) => void;
   onSaveToMusicFolder: (audioId: string) => void;
+  onOpenAudioActions: (sloka: SlokaEntry, audio: AudioFileSummary) => void;
   onSaveAllToSlokasFolder: () => void;
   savingSlokasFolder?: boolean;
   onRequestDelete: (sloka: SlokaEntry) => void;
@@ -101,6 +103,7 @@ export function LibraryView({
   onOpenEdit,
   onDownloadAudio,
   onSaveToMusicFolder,
+  onOpenAudioActions,
   onSaveAllToSlokasFolder,
   savingSlokasFolder = false,
   onRequestDelete,
@@ -738,6 +741,16 @@ export function LibraryView({
                             className="rounded-lg p-1.5 text-muted transition-colors hover:bg-subtle hover:text-ink sm:p-2"
                           >
                             <Download className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="library-row-share-save"
+                            onClick={() => onOpenAudioActions(sloka, audio)}
+                            aria-label={`Save to any folder or share ${sloka.title} to WhatsApp or Telegram`}
+                            title="Save to any folder or share (WhatsApp / Telegram)"
+                            className="rounded-lg p-1.5 text-muted transition-colors hover:bg-saffron-soft hover:text-saffron sm:p-2"
+                          >
+                            <Share2 className="h-4 w-4" aria-hidden="true" />
                           </button>
                         </>
                       ) : isCloudOnly ? (
