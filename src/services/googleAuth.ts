@@ -1,17 +1,12 @@
-import { initializeApp } from 'firebase/app';
 import {
-  getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
   type User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { auth } from './firebase';
 
 export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'] as const;
-
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
 for (const scope of DRIVE_SCOPES) {
@@ -42,6 +37,14 @@ export function initGoogleAuth(
   });
 }
 
+export function subscribeFirebaseUser(
+  onChange: (user: User | null, authReady: boolean) => void
+): () => void {
+  return onAuthStateChanged(auth, (user) => {
+    onChange(user, true);
+  });
+}
+
 export async function signInWithGoogleForDrive(): Promise<{
   user: User;
   accessToken: string;
@@ -54,6 +57,21 @@ export async function signInWithGoogleForDrive(): Promise<{
       throw new Error('Could not obtain Google Drive access. Please try signing in again.');
     }
     cachedAccessToken = credential.accessToken;
+    return { user: result.user, accessToken: cachedAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function signInWithGoogleCloud(): Promise<{
+  user: User;
+  accessToken: string | null;
+}> {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    cachedAccessToken = credential?.accessToken ?? null;
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;

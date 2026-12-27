@@ -118,8 +118,11 @@ export const JAPA_TARGETS = [
   { value: 1, label: '1×' },
   { value: 3, label: '3×' },
   { value: 5, label: '5×' },
+  { value: 10, label: '10×' },
   { value: 11, label: '11×' },
+  { value: 20, label: '20×' },
   { value: 21, label: '21×' },
+  { value: 30, label: '30×' },
   { value: 108, label: '108×' },
   { value: -1, label: 'Infinite' },
 ] as const;

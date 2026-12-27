@@ -1,0 +1,270 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private owner record for a signed-in Patwari Ravi Sloka Player account. Email is intentionally omitted to minimize PII exposure.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the account owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional display name shown inside the cloud sync header.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPreferences": {
+      "title": "User Preferences",
+      "description": "Cloud-synced categories, appearance, celebration toggle, and audio sound settings for a single user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the preferences owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customCategories": {
+          "type": "array",
+          "description": "User-created sloka categories (max 50 items)."
+        },
+        "hiddenDefaultCategories": {
+          "type": "array",
+          "description": "Default categories hidden by the user (max 25 items)."
+        },
+        "darkMode": {
+          "type": "boolean",
+          "description": "Whether Night Chanting dark mode is active."
+        },
+        "wallpaperOpacity": {
+          "type": "number",
+          "description": "Wallpaper readability scrim opacity between 0.1 and 1.0."
+        },
+        "autoDeityCelebrations": {
+          "type": "boolean",
+          "description": "Whether deity animations trigger automatically when switching categories."
+        },
+        "soundSettings": {
+          "type": "object",
+          "description": "Playback, EQ, drone, japa, and sleep timer preferences."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": [
+        "ownerId",
+        "customCategories",
+        "hiddenDefaultCategories",
+        "darkMode",
+        "wallpaperOpacity",
+        "autoDeityCelebrations",
+        "soundSettings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SlokaCloudRecord": {
+      "title": "Sloka Cloud Record",
+      "description": "Cloud-synced metadata for a single sloka entry (no raw audio blobs are stored in Firestore; audio files remain in IndexedDB and Google Drive).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the sloka owner.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Sloka display title.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "description": "Category tab name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 25 short tags."
+        },
+        "telugu": {
+          "type": "string",
+          "description": "Telugu script lyrics.",
+          "maxLength": 40000
+        },
+        "sanskrit": {
+          "type": "string",
+          "description": "Devanagari script lyrics.",
+          "maxLength": 40000
+        },
+        "transliteration": {
+          "type": "string",
+          "description": "Latin transliteration.",
+          "maxLength": 40000
+        },
+        "meaning": {
+          "type": "string",
+          "description": "English meaning or translation.",
+          "maxLength": 40000
+        },
+        "source": {
+          "type": "string",
+          "description": "Origin or trimmed-copy note.",
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "string",
+          "description": "Personal chanting notes.",
+          "maxLength": 20000
+        },
+        "favorite": {
+          "type": "boolean",
+          "description": "Favorite flag."
+        },
+        "learningStatus": {
+          "type": "string",
+          "enum": ["New", "Practicing", "Memorized"],
+          "description": "Memorization progress."
+        },
+        "playCount": {
+          "type": "number",
+          "description": "Completed playback count."
+        },
+        "lastPositionSec": {
+          "type": "number",
+          "description": "Last saved playback resume position in seconds."
+        },
+        "bookmarks": {
+          "type": "array",
+          "description": "Up to 100 timestamped verse bookmarks."
+        },
+        "queueOrder": {
+          "type": "number",
+          "description": "Global sequence order."
+        },
+        "categoryOrder": {
+          "type": "number",
+          "description": "Per-category sequence order."
+        },
+        "driveFileId": {
+          "type": "string",
+          "description": "Linked Google Drive file ID if backed up.",
+          "maxLength": 256
+        },
+        "driveFileName": {
+          "type": "string",
+          "description": "Linked Google Drive file name.",
+          "maxLength": 300
+        },
+        "driveSyncedAt": {
+          "type": "number",
+          "description": "Epoch ms when the audio was synced to Google Drive."
+        },
+        "cloudOnly": {
+          "type": "boolean",
+          "description": "True when local audio was offloaded after Drive backup."
+        },
+        "cachedDurationSec": {
+          "type": "number",
+          "description": "Cached audio duration in seconds."
+        },
+        "cachedSizeBytes": {
+          "type": "number",
+          "description": "Cached audio size in bytes."
+        },
+        "cachedFormatLabel": {
+          "type": "string",
+          "description": "Short format label (MP3, WAV, M4A, etc.).",
+          "maxLength": 24
+        },
+        "cachedOriginalName": {
+          "type": "string",
+          "description": "Original filename for audio restoration.",
+          "maxLength": 300
+        },
+        "localAudioId": {
+          "type": "string",
+          "description": "Reference ID of the audio blob inside local IndexedDB.",
+          "maxLength": 160
+        },
+        "clientUpdatedAt": {
+          "type": "number",
+          "description": "Epoch ms of last user modification for deterministic cross-device merge."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "category",
+        "tags",
+        "telugu",
+        "sanskrit",
+        "transliteration",
+        "meaning",
+        "source",
+        "notes",
+        "favorite",
+        "learningStatus",
+        "playCount",
+        "lastPositionSec",
+        "bookmarks",
+        "queueOrder",
+        "cloudOnly",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private owner profile document (no email stored)."
+    },
+    "/users/{userId}/settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Private cloud-synced preferences (doc id: preferences)."
+    },
+    "/users/{userId}/slokas/{slokaId}": {
+      "schema": { "$ref": "#/entities/SlokaCloudRecord" },
+      "description": "Private cloud-synced sloka metadata, lyrics, bookmarks, notes, and Drive references."
+    }
+  }
+}

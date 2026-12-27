@@ -1,0 +1,296 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || isBoundedString(data[field], maxLen);
+    }
+
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidStringList(val, maxItems, maxItemLen) {
+      return val is list &&
+        val.size() <= maxItems &&
+        (val.size() == 0 || (val[0] is string && val[0].size() <= maxItemLen));
+    }
+
+    function isValidBookmarkList(val, maxItems) {
+      return val is list &&
+        val.size() <= maxItems &&
+        (val.size() == 0 || (
+          val[0] is map &&
+          val[0].keys().hasAll(['id', 'label', 'timeSec', 'createdAt']) &&
+          val[0].keys().hasOnly(['id', 'label', 'timeSec', 'createdAt']) &&
+          val[0].id is string && val[0].id.size() <= 128 &&
+          val[0].label is string && val[0].label.size() <= 200 &&
+          val[0].timeSec is number && val[0].timeSec >= 0 && val[0].timeSec <= 86400 &&
+          val[0].createdAt is number && val[0].createdAt >= 0
+        ));
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isBoundedString(data.displayName, 120) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSoundSettings(ss) {
+      return ss is map &&
+        ss.keys().hasAll([
+          'volume', 'muted', 'playbackRate', 'balance', 'mono',
+          'eqGains', 'eqPreset', 'normalizer', 'fadeSec',
+          'droneKey', 'droneVolume', 'loopMode', 'shuffle',
+          'autoPlayNext', 'japaTarget', 'bellOnComplete', 'sleepMode'
+        ]) &&
+        ss.keys().hasOnly([
+          'volume', 'muted', 'playbackRate', 'balance', 'mono',
+          'eqGains', 'eqPreset', 'normalizer', 'fadeSec',
+          'droneKey', 'droneVolume', 'loopMode', 'shuffle',
+          'autoPlayNext', 'japaTarget', 'bellOnComplete', 'sleepMode'
+        ]) &&
+        ss.volume is number && ss.volume >= 0 && ss.volume <= 1.5 &&
+        ss.muted is bool &&
+        ss.playbackRate is number && ss.playbackRate >= 0.5 && ss.playbackRate <= 2.0 &&
+        ss.balance is number && ss.balance >= -1 && ss.balance <= 1 &&
+        ss.mono is bool &&
+        ss.eqGains is list && ss.eqGains.size() == 5 && ss.eqGains[0] is number &&
+        ss.eqPreset is string && ss.eqPreset.size() <= 40 &&
+        ss.normalizer is bool &&
+        ss.fadeSec is number && ss.fadeSec >= 0 && ss.fadeSec <= 5 &&
+        ss.droneKey is string && ss.droneKey.size() <= 8 &&
+        ss.droneVolume is number && ss.droneVolume >= 0 && ss.droneVolume <= 1 &&
+        ss.loopMode in ['off', 'all', 'one'] &&
+        ss.shuffle is bool &&
+        ss.autoPlayNext is bool &&
+        ss.japaTarget is number && ss.japaTarget >= -1 && ss.japaTarget <= 10000 &&
+        ss.bellOnComplete is bool &&
+        ss.sleepMode in ['off', '5', '10', '15', '30', '60', 'end'];
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'customCategories', 'hiddenDefaultCategories',
+          'darkMode', 'wallpaperOpacity', 'autoDeityCelebrations',
+          'soundSettings', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'customCategories', 'hiddenDefaultCategories',
+          'darkMode', 'wallpaperOpacity', 'autoDeityCelebrations',
+          'soundSettings', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        isValidStringList(data.customCategories, 50, 60) &&
+        isValidStringList(data.hiddenDefaultCategories, 25, 60) &&
+        data.darkMode is bool &&
+        data.wallpaperOpacity is number && data.wallpaperOpacity >= 0.1 && data.wallpaperOpacity <= 1.0 &&
+        data.autoDeityCelebrations is bool &&
+        isValidSoundSettings(data.soundSettings) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSloka(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'category', 'tags',
+          'telugu', 'sanskrit', 'transliteration', 'meaning',
+          'source', 'notes', 'favorite', 'learningStatus',
+          'playCount', 'lastPositionSec', 'bookmarks',
+          'queueOrder', 'cloudOnly', 'clientUpdatedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'title', 'category', 'tags',
+          'telugu', 'sanskrit', 'transliteration', 'meaning',
+          'source', 'notes', 'favorite', 'learningStatus',
+          'playCount', 'lastPositionSec', 'bookmarks',
+          'queueOrder', 'categoryOrder', 'driveFileId',
+          'driveFileName', 'driveSyncedAt', 'cloudOnly',
+          'cachedDurationSec', 'cachedSizeBytes', 'cachedFormatLabel',
+          'cachedOriginalName', 'localAudioId', 'clientUpdatedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == userId &&
+        data.ownerId == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        isValidStringList(data.tags, 25, 60) &&
+        isBoundedString(data.telugu, 40000) &&
+        isBoundedString(data.sanskrit, 40000) &&
+        isBoundedString(data.transliteration, 40000) &&
+        isBoundedString(data.meaning, 40000) &&
+        isBoundedString(data.source, 300) &&
+        isBoundedString(data.notes, 20000) &&
+        data.favorite is bool &&
+        data.learningStatus in ['New', 'Practicing', 'Memorized'] &&
+        data.playCount is number && data.playCount >= 0 && data.playCount <= 1000000 &&
+        data.lastPositionSec is number && data.lastPositionSec >= 0 && data.lastPositionSec <= 86400 &&
+        isValidBookmarkList(data.bookmarks, 100) &&
+        data.queueOrder is number && data.queueOrder >= 0 && data.queueOrder <= 1000000 &&
+        isOptionalNumberInRange(data, 'categoryOrder', 0, 1000000) &&
+        isOptionalBoundedString(data, 'driveFileId', 256) &&
+        isOptionalBoundedString(data, 'driveFileName', 300) &&
+        isOptionalNumberInRange(data, 'driveSyncedAt', 0, 9999999999999) &&
+        data.cloudOnly is bool &&
+        isOptionalNumberInRange(data, 'cachedDurationSec', 0, 86400) &&
+        isOptionalNumberInRange(data, 'cachedSizeBytes', 0, 5000000000) &&
+        isOptionalBoundedString(data, 'cachedFormatLabel', 24) &&
+        isOptionalBoundedString(data, 'cachedOriginalName', 300) &&
+        isOptionalBoundedString(data, 'localAudioId', 160) &&
+        data.clientUpdatedAt is number && data.clientUpdatedAt >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidUserProfile(incoming(), userId) &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      match /settings/{settingsId} {
+        allow get: if isValidId(userId) &&
+          isValidId(settingsId) &&
+          isOwner(userId) &&
+          (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) &&
+          settingsId == 'preferences' &&
+          isOwner(userId) &&
+          isValidUserPreferences(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidUserPreferences(incoming(), userId) &&
+          isValidId(userId) &&
+          settingsId == 'preferences' &&
+          isOwner(userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'customCategories', 'hiddenDefaultCategories',
+            'darkMode', 'wallpaperOpacity', 'autoDeityCelebrations',
+            'soundSettings', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) &&
+          settingsId == 'preferences' &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      match /slokas/{slokaId} {
+        allow get: if isValidId(userId) &&
+          isValidId(slokaId) &&
+          isOwner(userId) &&
+          (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isValidId(userId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) &&
+          isValidId(slokaId) &&
+          isOwner(userId) &&
+          isValidSloka(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidSloka(incoming(), userId) &&
+          isValidId(userId) &&
+          isValidId(slokaId) &&
+          isOwner(userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Edit content, lyrics, notes, status, favorite, bookmarks
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'category', 'tags', 'telugu', 'sanskrit',
+              'transliteration', 'meaning', 'source', 'notes',
+              'favorite', 'learningStatus', 'bookmarks',
+              'categoryOrder', 'queueOrder', 'clientUpdatedAt', 'updatedAt'
+            ]) ||
+            // Action: Update playback progress & count
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'playCount', 'lastPositionSec', 'clientUpdatedAt', 'updatedAt'
+            ]) ||
+            // Action: Update Google Drive / local audio metadata sync
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driveFileId', 'driveFileName', 'driveSyncedAt', 'cloudOnly',
+              'cachedDurationSec', 'cachedSizeBytes', 'cachedFormatLabel',
+              'cachedOriginalName', 'localAudioId', 'clientUpdatedAt', 'updatedAt'
+            ]) ||
+            // Action: Full record merge sync from another device
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'category', 'tags', 'telugu', 'sanskrit',
+              'transliteration', 'meaning', 'source', 'notes',
+              'favorite', 'learningStatus', 'playCount', 'lastPositionSec',
+              'bookmarks', 'queueOrder', 'categoryOrder', 'driveFileId',
+              'driveFileName', 'driveSyncedAt', 'cloudOnly',
+              'cachedDurationSec', 'cachedSizeBytes', 'cachedFormatLabel',
+              'cachedOriginalName', 'localAudioId', 'clientUpdatedAt', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) &&
+          isValidId(slokaId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

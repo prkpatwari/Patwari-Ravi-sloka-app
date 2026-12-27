@@ -1,6 +1,9 @@
-import { Image as ImageIcon, Moon, Search, Sun, Upload } from 'lucide-react';
+import { Cloud, Image as ImageIcon, Moon, RefreshCw, Search, Sun, Upload } from 'lucide-react';
 import type { StorageUsageInfo } from '../types/sloka';
 import { formatFileSize } from '../utils/audioUtils';
+import { PWAInstallButton } from './PWAInstallButton';
+
+export type CloudSyncState = 'signed-out' | 'syncing' | 'saved' | 'error';
 
 interface TopBarProps {
   searchQuery: string;
@@ -8,6 +11,8 @@ interface TopBarProps {
   storageInfo: StorageUsageInfo;
   darkMode: boolean;
   hasActiveWallpaper: boolean;
+  cloudSyncState?: CloudSyncState;
+  onCloudAction?: () => void;
   onToggleDarkMode: () => void;
   onOpenWallpapers: () => void;
   onOpenUpload: () => void;
@@ -20,6 +25,8 @@ export function TopBar({
   storageInfo,
   darkMode,
   hasActiveWallpaper,
+  cloudSyncState = 'signed-out',
+  onCloudAction,
   onToggleDarkMode,
   onOpenWallpapers,
   onOpenUpload,
@@ -90,6 +97,60 @@ export function TopBar({
           >
             {formatFileSize(displayBytes)} stored
           </span>
+
+          <PWAInstallButton />
+
+          {onCloudAction && (
+            <button
+              type="button"
+              onClick={onCloudAction}
+              aria-label={
+                cloudSyncState === 'saved'
+                  ? 'Work saved online — manage cloud sync'
+                  : cloudSyncState === 'syncing'
+                  ? 'Saving work online'
+                  : cloudSyncState === 'error'
+                  ? 'Online sync issue — tap to review'
+                  : 'Sign in to save work online'
+              }
+              title={
+                cloudSyncState === 'saved'
+                  ? 'Saved online — synced across browsers'
+                  : cloudSyncState === 'syncing'
+                  ? 'Saving online...'
+                  : cloudSyncState === 'error'
+                  ? 'Cloud sync needs attention'
+                  : 'Sign in with Google to save online'
+              }
+              className={`inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors sm:px-2.5 ${
+                cloudSyncState === 'saved'
+                  ? 'border-emerald-600/40 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300'
+                  : cloudSyncState === 'error'
+                  ? 'border-amber-500/50 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300'
+                  : 'border-line bg-surface text-ink hover:bg-subtle'
+              }`}
+            >
+              {cloudSyncState === 'syncing' ? (
+                <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-saffron" aria-hidden="true" />
+              ) : (
+                <Cloud
+                  className={`h-4 w-4 shrink-0 ${
+                    cloudSyncState === 'saved' ? 'text-emerald-600 dark:text-emerald-400' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="hidden lg:inline">
+                {cloudSyncState === 'saved'
+                  ? 'Saved'
+                  : cloudSyncState === 'syncing'
+                  ? 'Saving'
+                  : cloudSyncState === 'error'
+                  ? 'Sync'
+                  : 'Save Online'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

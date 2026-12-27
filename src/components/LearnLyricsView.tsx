@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   BookmarkPlus,
+  BookOpen,
   Check,
   Download,
+  Image as ImageIcon,
   Minus,
+  Music,
   Pause,
   Pencil,
   Play,
@@ -23,6 +26,8 @@ import type { AudioActionsTarget } from './AudioFileActionsMenu';
 import type {
   AudioFileSummary,
   LearningStatus,
+  SlokaAttachmentCounts,
+  SlokaAttachmentKind,
   SlokaCategory,
   SlokaEntry,
   SoundSettings,
@@ -42,6 +47,7 @@ import {
   LEARNING_STATUSES,
   SPEED_OPTIONS,
 } from '../utils/audioUtils';
+import { PlayableSlokaWords } from './PlayableSlokaWords';
 import { WaveformScrubber } from './WaveformScrubber';
 
 interface LearnLyricsViewProps {
@@ -83,6 +89,15 @@ interface LearnLyricsViewProps {
   onOpenAudioActions: (target: AudioActionsTarget) => void;
   onOpenUpload: () => void;
   onToast: (message: string, tone?: ToastNotice['tone']) => void;
+  stopSignal?: number;
+  onBeforePlayWord?: () => void;
+  onSaveUploadedLyrics?: (
+    slokaId: string,
+    script: 'telugu' | 'sanskrit' | 'english',
+    text: string
+  ) => void;
+  attachmentCounts?: SlokaAttachmentCounts;
+  onOpenAttachments?: (sloka: SlokaEntry, tab: SlokaAttachmentKind) => void;
 }
 
 type ScriptChoice = 'all' | 'telugu' | 'devanagari' | 'english';
@@ -118,6 +133,11 @@ export function LearnLyricsView({
   onOpenAudioActions,
   onOpenUpload,
   onToast,
+  stopSignal = 0,
+  onBeforePlayWord,
+  onSaveUploadedLyrics,
+  attachmentCounts,
+  onOpenAttachments,
 }: LearnLyricsViewProps) {
   const [scriptView, setScriptView] = useState<ScriptChoice>('all');
   const [textScale, setTextScale] = useState(1);
@@ -1171,6 +1191,96 @@ export function LearnLyricsView({
           </div>
         )}
       </section>
+
+      {/* Companion Attachments Bar: Upload Meaning, Image, or extra Audio */}
+      {onOpenAttachments && (
+        <section
+          aria-label="Companion attachments for this sloka"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3.5"
+        >
+          <p className="text-xs font-semibold text-ink">
+            Attach to this track
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const meaningCount =
+                (attachmentCounts?.meaning ?? 0) + (sloka.meaning.trim() ? 1 : 0);
+              const imageCount = attachmentCounts?.image ?? 0;
+              const extraAudioCount = attachmentCounts?.audio ?? 0;
+              return (
+                <>
+                  <button
+                    type="button"
+                    data-testid="learn-att-meaning-btn"
+                    onClick={() => onOpenAttachments(sloka, 'meaning')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      meaningCount > 0
+                        ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                        : 'border-line bg-subtle text-ink hover:border-[var(--accent-saffron)] hover:text-saffron'
+                    }`}
+                  >
+                    <BookOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Meaning</span>
+                    {meaningCount > 0 && (
+                      <span className="font-mono-tabular opacity-85">({meaningCount})</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="learn-att-image-btn"
+                    onClick={() => onOpenAttachments(sloka, 'image')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      imageCount > 0
+                        ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                        : 'border-line bg-subtle text-ink hover:border-[var(--accent-saffron)] hover:text-saffron'
+                    }`}
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Image</span>
+                    {imageCount > 0 && (
+                      <span className="font-mono-tabular opacity-85">({imageCount})</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="learn-att-audio-btn"
+                    onClick={() => onOpenAttachments(sloka, 'audio')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      extraAudioCount > 0
+                        ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                        : 'border-line bg-subtle text-ink hover:border-[var(--accent-saffron)] hover:text-saffron'
+                    }`}
+                  >
+                    <Music className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Audio</span>
+                    {extraAudioCount > 0 && (
+                      <span className="font-mono-tabular opacity-85">({extraAudioCount})</span>
+                    )}
+                  </button>
+                </>
+              );
+            })()}
+          </div>
+        </section>
+      )}
+
+      {/* Playable Words & Repeat Loop (10, 20, 30, 108) */}
+      <PlayableSlokaWords
+        slokaId={sloka.id}
+        teluguText={sloka.telugu}
+        sanskritText={sloka.sanskrit}
+        transliterationText={sloka.transliteration}
+        stopSignal={stopSignal}
+        onBeforePlay={() => onBeforePlayWord?.()}
+        onSaveUploadedText={
+          onSaveUploadedLyrics
+            ? (text, script) => onSaveUploadedLyrics(sloka.id, script, text)
+            : undefined
+        }
+        onToast={onToast}
+      />
 
       {/* Bookmarks & Practice Notes */}
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2">

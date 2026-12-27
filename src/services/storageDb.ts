@@ -2,6 +2,9 @@ import type {
   AudioFileRecord,
   AudioFileSummary,
   LearningStatus,
+  SlokaAttachmentCounts,
+  SlokaAttachmentKind,
+  SlokaAttachmentRecord,
   SlokaBookmark,
   SlokaCategory,
   SlokaEntry,
@@ -323,6 +326,16 @@ export async function saveCustomCategories(categories: string[]): Promise<void> 
 export async function saveHiddenDefaultCategories(categories: string[]): Promise<void> {
   await runTx([META_STORE], 'readwrite', async (tx) => {
     tx.objectStore(META_STORE).put({ key: 'hidden-default-categories', value: categories });
+  });
+}
+
+export async function upsertSlokasFromCloud(slokas: SlokaEntry[]): Promise<void> {
+  if (slokas.length === 0) return;
+  await runTx([SLOKA_STORE], 'readwrite', async (tx) => {
+    const store = tx.objectStore(SLOKA_STORE);
+    for (const s of slokas) {
+      store.put(s);
+    }
   });
 }
 
@@ -948,9 +961,10 @@ export async function deleteSlokaAndAudio(
   let deletedAudioId: string | null = null;
   let freedBytes = 0;
 
-  await runTx([SLOKA_STORE, AUDIO_STORE], 'readwrite', async (tx) => {
+  await runTx([SLOKA_STORE, AUDIO_STORE, META_STORE], 'readwrite', async (tx) => {
     const slokaStore = tx.objectStore(SLOKA_STORE);
     const audioStore = tx.objectStore(AUDIO_STORE);
+    const metaStore = tx.objectStore(META_STORE);
     const raw = await idbRequest<Partial<SlokaEntry> | undefined>(slokaStore.get(slokaId));
     if (!raw) return;
 
@@ -967,6 +981,15 @@ export async function deleteSlokaAndAudio(
         const audioRec = await idbRequest<AudioFileRecord | undefined>(audioStore.get(deletedAudioId));
         if (audioRec) freedBytes = audioRec.sizeBytes || audioRec.blob.size || 0;
         audioStore.delete(deletedAudioId);
+      }
+    }
+
+    // Clean up any companion Meaning/Image/Audio attachments linked to this sloka
+    const prefix = `${ATTACHMENT_KEY_PREFIX}${slokaId}:`;
+    const metaKeys = await idbRequest<IDBValidKey[]>(metaStore.getAllKeys());
+    for (const k of metaKeys) {
+      if (typeof k === 'string' && k.startsWith(prefix)) {
+        metaStore.delete(k);
       }
     }
   });
@@ -1047,7 +1070,124 @@ function guessMimeFromFilename(filename: string): string {
   return 'audio/mpeg';
 }
 
+const ATTACHMENT_KEY_PREFIX = 'sloka-att:';
 const WALLPAPER_KEY_PREFIX = 'wallpaper:';
+
+interface MetaAttachmentEntry extends SlokaAttachmentRecord {
+  key: string;
+}
+
+export async function loadAllAttachmentCounts(): Promise<Record<string, SlokaAttachmentCounts>> {
+  const db = await openDatabase();
+  const tx = db.transaction(META_STORE, 'readonly');
+  const all = await idbRequest<Array<{ key: string } & Partial<MetaAttachmentEntry>>>(
+    tx.objectStore(META_STORE).getAll()
+  );
+  const counts: Record<string, SlokaAttachmentCounts> = {};
+  for (const item of all) {
+    if (typeof item?.key !== 'string' || !item.key.startsWith(ATTACHMENT_KEY_PREFIX)) continue;
+    if (!item.slokaId || !item.kind) continue;
+    if (!counts[item.slokaId]) {
+      counts[item.slokaId] = { meaning: 0, image: 0, audio: 0 };
+    }
+    if (item.kind === 'meaning') counts[item.slokaId].meaning += 1;
+    else if (item.kind === 'image') counts[item.slokaId].image += 1;
+    else if (item.kind === 'audio') counts[item.slokaId].audio += 1;
+  }
+  return counts;
+}
+
+export async function listSlokaAttachments(slokaId: string): Promise<SlokaAttachmentRecord[]> {
+  const db = await openDatabase();
+  const tx = db.transaction(META_STORE, 'readonly');
+  const prefix = `${ATTACHMENT_KEY_PREFIX}${slokaId}:`;
+  const all = await idbRequest<Array<{ key: string } & Partial<MetaAttachmentEntry>>>(
+    tx.objectStore(META_STORE).getAll()
+  );
+  return all
+    .filter(
+      (item): item is MetaAttachmentEntry =>
+        typeof item?.key === 'string' &&
+        item.key.startsWith(prefix) &&
+        typeof item.id === 'string' &&
+        typeof item.kind === 'string'
+    )
+    .map((item) => ({
+      id: item.id,
+      slokaId: item.slokaId,
+      kind: item.kind,
+      label: item.label || item.fileName || 'Attachment',
+      fileName: item.fileName || 'attachment',
+      mimeType: item.mimeType || 'application/octet-stream',
+      sizeBytes: item.sizeBytes || (item.blob instanceof Blob ? item.blob.size : 0),
+      blob: item.blob instanceof Blob ? item.blob : undefined,
+      textContent: typeof item.textContent === 'string' ? item.textContent : undefined,
+      createdAt: item.createdAt || Date.now(),
+      updatedAt: item.updatedAt || Date.now(),
+    }))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function saveSlokaAttachment(input: {
+  slokaId: string;
+  kind: SlokaAttachmentKind;
+  label?: string;
+  file?: File;
+  textContent?: string;
+}): Promise<SlokaAttachmentRecord> {
+  const now = Date.now();
+  const id = `att-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const fileName = input.file?.name || `${input.kind}-${now}.txt`;
+  const mimeType =
+    input.file?.type ||
+    (input.kind === 'audio'
+      ? guessMimeFromFilename(fileName)
+      : input.kind === 'image'
+      ? 'image/jpeg'
+      : 'text/plain');
+  const sizeBytes =
+    input.file?.size ??
+    (input.textContent ? new Blob([input.textContent], { type: 'text/plain' }).size : 0);
+
+  const record: MetaAttachmentEntry = {
+    key: `${ATTACHMENT_KEY_PREFIX}${input.slokaId}:${id}`,
+    id,
+    slokaId: input.slokaId,
+    kind: input.kind,
+    label: (input.label?.trim() || fileName.replace(/\.[^.]+$/, '')).slice(0, 120),
+    fileName,
+    mimeType,
+    sizeBytes,
+    blob: input.file,
+    textContent: input.textContent,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).put(record);
+  });
+
+  return {
+    id: record.id,
+    slokaId: record.slokaId,
+    kind: record.kind,
+    label: record.label,
+    fileName: record.fileName,
+    mimeType: record.mimeType,
+    sizeBytes: record.sizeBytes,
+    blob: record.blob,
+    textContent: record.textContent,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export async function deleteSlokaAttachment(slokaId: string, attachmentId: string): Promise<void> {
+  await runTx([META_STORE], 'readwrite', async (tx) => {
+    tx.objectStore(META_STORE).delete(`${ATTACHMENT_KEY_PREFIX}${slokaId}:${attachmentId}`);
+  });
+}
 
 export interface StoredWallpaperRecord {
   targetKey: string; // e.g. 'tab:library' | 'category:Devi'

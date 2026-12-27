@@ -40,5 +40,7 @@ test('clampOverlayOpacity keeps readability scrim within safe bounds', () => {
 
 test('getWallpaperDisplayLabel produces readable labels', () => {
   assert.equal(getWallpaperDisplayLabel('tab:learn'), 'Learn & Lyrics tab');
+  assert.equal(getWallpaperDisplayLabel('tab:vedic'), 'Vedic Guru tab');
+  assert.equal(getWallpaperDisplayLabel('tab:text-to-audio'), 'Text to Audio tab');
   assert.equal(getWallpaperDisplayLabel('category:Vishnu'), 'Vishnu category');
 });

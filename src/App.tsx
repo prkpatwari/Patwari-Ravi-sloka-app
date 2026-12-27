@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Library, Power } from 'lucide-react';
+import { BookOpen, FileAudio, Library, Mic, Power } from 'lucide-react';
 import { AudioFileActionsMenu, type AudioActionsTarget } from './components/AudioFileActionsMenu';
 import { BottomMiniPlayer } from './components/BottomMiniPlayer';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
@@ -11,11 +11,28 @@ import { EditSlokaModal } from './components/EditSlokaModal';
 import { GoogleDriveModal } from './components/GoogleDriveModal';
 import { LearnLyricsView } from './components/LearnLyricsView';
 import { LibraryView } from './components/LibraryView';
+import type { User } from 'firebase/auth';
 import { NowPlayingSheet } from './components/NowPlayingSheet';
-import { TopBar } from './components/TopBar';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { TopBar, type CloudSyncState } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
+import { SlokaAttachmentsModal } from './components/SlokaAttachmentsModal';
+import { TextToAudioView } from './components/TextToAudioView';
+import { VedicGuruView } from './components/VedicGuruView';
 import { WallpaperModal, type WallpaperViewItem } from './components/WallpaperModal';
 import { audioEngine } from './services/audioEngine';
+import {
+  deleteSlokaFromCloud,
+  ensureCloudUserProfile,
+  loadPreferencesFromCloud,
+  saveMultipleSlokasToCloud,
+  savePreferencesToCloud,
+  saveSlokaToCloud,
+  subscribeCloudPreferences,
+  subscribeCloudSlokas,
+} from './services/cloudSyncService';
+import { isQuotaExceededError } from './services/firebase';
+import { signInWithGoogleCloud, subscribeFirebaseUser } from './services/googleAuth';
 import {
   saveAllAudioFilesToSlokasFolder,
   saveAudioToMusicFolder,
@@ -33,6 +50,7 @@ import {
   getStorageUsageEstimate,
   importNewSlokaFromDrive,
   initializeAndLoadLibrary,
+  loadAllAttachmentCounts,
   loadAllLibraryRecords,
   loadAllWallpapers,
   offloadLocalAudioKeepDriveRef,
@@ -45,12 +63,15 @@ import {
   saveHiddenDefaultCategories,
   saveWallpaperBlob,
   updateSlokaRecord,
+  upsertSlokasFromCloud,
 } from './services/storageDb';
 import type {
   AppTab,
   AudioFileSummary,
   LearningStatus,
   LoopMode,
+  SlokaAttachmentCounts,
+  SlokaAttachmentKind,
   SlokaCategory,
   SlokaEntry,
   SleepTimerMode,
@@ -93,6 +114,8 @@ import {
   getWallpaperDisplayLabel,
   resolveActiveWallpaperKey,
 } from './utils/wallpaperUtils';
+import { mergeCloudSlokaWithLocal } from './utils/cloudSyncUtils';
+import { describeGoogleAuthError } from './utils/driveSyncUtils';
 
 const SOUND_SETTINGS_KEY = 'patwari-ravi-sound-settings-v2';
 const THEME_STORAGE_KEY = 'patwari-ravi-theme-v2';
@@ -178,6 +201,21 @@ export default function App() {
   const [loopB, setLoopB] = useState<number | null>(null);
   const [japaDone, setJapaDone] = useState(0);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [vedicStopSignal, setVedicStopSignal] = useState(0);
+  const stopVedicGuru = useCallback(() => setVedicStopSignal((n) => n + 1), []);
+  const [learnStopSignal, setLearnStopSignal] = useState(0);
+  const stopLearnWords = useCallback(() => setLearnStopSignal((n) => n + 1), []);
+  const [textToAudioStopSignal, setTextToAudioStopSignal] = useState(0);
+  const stopTextToAudio = useCallback(() => setTextToAudioStopSignal((n) => n + 1), []);
+  const [attachmentStopSignal, setAttachmentStopSignal] = useState(0);
+  const stopAttachments = useCallback(() => setAttachmentStopSignal((n) => n + 1), []);
+  const [attachmentCountsBySloka, setAttachmentCountsBySloka] = useState<
+    Record<string, SlokaAttachmentCounts>
+  >({});
+  const [attachmentTarget, setAttachmentTarget] = useState<{
+    slokaId: string;
+    tab: SlokaAttachmentKind;
+  } | null>(null);
 
   // Settings persisted separately in localStorage
   const [soundSettings, setSoundSettings] = useState<SoundSettings>(loadSoundSettings);
@@ -209,6 +247,32 @@ export default function App() {
   const [wallpaperOpacity, setWallpaperOpacity] = useState<number>(loadWallpaperOpacity);
   const wallpaperUrlsRef = useRef<Record<string, string>>({});
 
+  // Online Cloud Sync State (Firebase Firestore)
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudAuthReady, setCloudAuthReady] = useState(false);
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('signed-out');
+  const cloudSyncedUidRef = useRef<string | null>(null);
+  const applyingRemoteRef = useRef(false);
+  const prefsSaveTimerRef = useRef<number | null>(null);
+  const slokasRef = useRef<SlokaEntry[]>(slokas);
+  const audioByIdRef = useRef<Record<string, AudioFileSummary>>({});
+  const customCategoriesRef = useRef<string[]>(customCategories);
+  const hiddenDefaultCategoriesRef = useRef<string[]>(hiddenDefaultCategories);
+  const darkModeRef = useRef<boolean>(darkMode);
+  const wallpaperOpacityRef = useRef<number>(wallpaperOpacity);
+  const autoDeityCelebrationsRef = useRef<boolean>(autoDeityCelebrations);
+
+  slokasRef.current = slokas;
+  audioByIdRef.current = audioFiles.reduce<Record<string, AudioFileSummary>>((acc, a) => {
+    acc[a.id] = a;
+    return acc;
+  }, {});
+  customCategoriesRef.current = customCategories;
+  hiddenDefaultCategoriesRef.current = hiddenDefaultCategories;
+  darkModeRef.current = darkMode;
+  wallpaperOpacityRef.current = wallpaperOpacity;
+  autoDeityCelebrationsRef.current = autoDeityCelebrations;
+
   const toastTimerRef = useRef<number | null>(null);
   const lastSavedPosRef = useRef<number>(0);
   const activeSlokaRef = useRef<SlokaEntry | null>(null);
@@ -236,6 +300,246 @@ export default function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
   }, []);
+
+  const handleCloudWriteError = useCallback(
+    (err: unknown) => {
+      setCloudSyncState('error');
+      if (isQuotaExceededError(err)) {
+        showToast('Online storage quota exceeded for today. Changes remain saved locally and reset tomorrow.', 'warning');
+      } else {
+        console.error('Cloud sync error:', err);
+      }
+    },
+    [showToast]
+  );
+
+  const pushSlokaOnline = useCallback(
+    (sloka: SlokaEntry) => {
+      const uid = cloudUser?.uid;
+      if (!uid || applyingRemoteRef.current) return;
+      const a = sloka.audioId ? audioByIdRef.current[sloka.audioId] : undefined;
+      setCloudSyncState('syncing');
+      void saveSlokaToCloud(
+        uid,
+        sloka,
+        a
+          ? {
+              cachedDurationSec: a.durationSec,
+              cachedSizeBytes: a.sizeBytes,
+              cachedFormatLabel: a.formatLabel,
+              cachedOriginalName: a.originalName,
+            }
+          : undefined
+      )
+        .then(() => setCloudSyncState('saved'))
+        .catch(handleCloudWriteError);
+    },
+    [cloudUser?.uid, handleCloudWriteError]
+  );
+
+  const pushBatchSlokasOnline = useCallback(
+    (items: SlokaEntry[]) => {
+      const uid = cloudUser?.uid;
+      if (!uid || applyingRemoteRef.current || items.length === 0) return;
+      setCloudSyncState('syncing');
+      void saveMultipleSlokasToCloud(uid, items, audioByIdRef.current)
+        .then(() => setCloudSyncState('saved'))
+        .catch(handleCloudWriteError);
+    },
+    [cloudUser?.uid, handleCloudWriteError]
+  );
+
+  const removeSlokaOnline = useCallback(
+    (slokaId: string) => {
+      const uid = cloudUser?.uid;
+      if (!uid || applyingRemoteRef.current) return;
+      setCloudSyncState('syncing');
+      void deleteSlokaFromCloud(uid, slokaId)
+        .then(() => setCloudSyncState('saved'))
+        .catch(handleCloudWriteError);
+    },
+    [cloudUser?.uid, handleCloudWriteError]
+  );
+
+  // Subscribe to persistent Firebase Auth state
+  useEffect(() => {
+    const unsub = subscribeFirebaseUser((user, ready) => {
+      setCloudUser(user);
+      setCloudAuthReady(ready);
+      if (!user) {
+        cloudSyncedUidRef.current = null;
+        setCloudSyncState('signed-out');
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Initial sync & live cross-device listeners once authenticated and local DB loaded
+  useEffect(() => {
+    const uid = cloudUser?.uid;
+    if (!cloudAuthReady || !uid || loading) return;
+
+    let cancelled = false;
+    let unsubSlokas: (() => void) | null = null;
+    let unsubPrefs: (() => void) | null = null;
+
+    void (async () => {
+      try {
+        setCloudSyncState('syncing');
+        await ensureCloudUserProfile(uid, cloudUser.displayName);
+        if (cancelled) return;
+
+        if (cloudSyncedUidRef.current !== uid) {
+          await saveMultipleSlokasToCloud(uid, slokasRef.current, audioByIdRef.current);
+          const remotePrefs = await loadPreferencesFromCloud(uid);
+          if (!remotePrefs) {
+            await savePreferencesToCloud(uid, {
+              customCategories: customCategoriesRef.current,
+              hiddenDefaultCategories: hiddenDefaultCategoriesRef.current,
+              darkMode: darkModeRef.current,
+              wallpaperOpacity: wallpaperOpacityRef.current,
+              autoDeityCelebrations: autoDeityCelebrationsRef.current,
+              soundSettings: settingsRef.current,
+            });
+          }
+          cloudSyncedUidRef.current = uid;
+        }
+
+        if (cancelled) return;
+
+        unsubSlokas = subscribeCloudSlokas(
+          uid,
+          (items) => {
+            if (cancelled || items.length === 0) {
+              if (!cancelled) setCloudSyncState('saved');
+              return;
+            }
+            const localMap = new Map(slokasRef.current.map((s) => [s.id, s]));
+            const changed: SlokaEntry[] = [];
+            const nextMap = new Map(localMap);
+            for (const item of items) {
+              const local = localMap.get(item.id);
+              const { merged, changed: didChange } = mergeCloudSlokaWithLocal(
+                item.id,
+                item.data,
+                local
+              );
+              if (didChange) {
+                changed.push(merged);
+                nextMap.set(merged.id, merged);
+              }
+            }
+            if (changed.length > 0) {
+              applyingRemoteRef.current = true;
+              const nextList = Array.from(nextMap.values()).sort(
+                (a, b) => b.createdAt - a.createdAt
+              );
+              setSlokas(nextList);
+              void upsertSlokasFromCloud(changed);
+              window.setTimeout(() => {
+                applyingRemoteRef.current = false;
+              }, 200);
+            }
+            setCloudSyncState('saved');
+          },
+          handleCloudWriteError
+        );
+
+        unsubPrefs = subscribeCloudPreferences(
+          uid,
+          (remotePrefs) => {
+            if (cancelled || !remotePrefs) return;
+            applyingRemoteRef.current = true;
+            setCustomCategories((prev) =>
+              JSON.stringify(prev) === JSON.stringify(remotePrefs.customCategories)
+                ? prev
+                : remotePrefs.customCategories
+            );
+            setHiddenDefaultCategories((prev) =>
+              JSON.stringify(prev) === JSON.stringify(remotePrefs.hiddenDefaultCategories)
+                ? prev
+                : remotePrefs.hiddenDefaultCategories
+            );
+            setDarkMode(remotePrefs.darkMode);
+            setWallpaperOpacity(clampOverlayOpacity(remotePrefs.wallpaperOpacity));
+            setAutoDeityCelebrations(remotePrefs.autoDeityCelebrations);
+            if (remotePrefs.soundSettings) {
+              setSoundSettings((prev) =>
+                JSON.stringify(prev) === JSON.stringify(remotePrefs.soundSettings)
+                  ? prev
+                  : { ...DEFAULT_SOUND_SETTINGS, ...remotePrefs.soundSettings }
+              );
+            }
+            window.setTimeout(() => {
+              applyingRemoteRef.current = false;
+            }, 250);
+          },
+          handleCloudWriteError
+        );
+
+        setCloudSyncState('saved');
+      } catch (err) {
+        if (!cancelled) handleCloudWriteError(err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubSlokas?.();
+      unsubPrefs?.();
+    };
+  }, [cloudAuthReady, cloudUser?.uid, cloudUser?.displayName, loading, handleCloudWriteError]);
+
+  // Debounced automatic online saving for preferences (never writes on slider drags or remote hydration)
+  useEffect(() => {
+    const uid = cloudUser?.uid;
+    if (!uid || loading || cloudSyncedUidRef.current !== uid || applyingRemoteRef.current) return;
+    if (prefsSaveTimerRef.current) window.clearTimeout(prefsSaveTimerRef.current);
+    prefsSaveTimerRef.current = window.setTimeout(() => {
+      if (applyingRemoteRef.current) return;
+      setCloudSyncState('syncing');
+      void savePreferencesToCloud(uid, {
+        customCategories,
+        hiddenDefaultCategories,
+        darkMode,
+        wallpaperOpacity,
+        autoDeityCelebrations,
+        soundSettings,
+      })
+        .then(() => setCloudSyncState('saved'))
+        .catch(handleCloudWriteError);
+    }, 1500);
+
+    return () => {
+      if (prefsSaveTimerRef.current) window.clearTimeout(prefsSaveTimerRef.current);
+    };
+  }, [
+    cloudUser?.uid,
+    loading,
+    customCategories,
+    hiddenDefaultCategories,
+    darkMode,
+    wallpaperOpacity,
+    autoDeityCelebrations,
+    soundSettings,
+    handleCloudWriteError,
+  ]);
+
+  const handleCloudAction = useCallback(async () => {
+    if (cloudUser) {
+      setDriveInitialSubTab('backup');
+      setDriveOpen(true);
+      return;
+    }
+    try {
+      setCloudSyncState('syncing');
+      await signInWithGoogleCloud();
+      showToast('Signed in — your work now saves online automatically', 'success');
+    } catch (err) {
+      setCloudSyncState('signed-out');
+      showToast(describeGoogleAuthError(err), 'warning');
+    }
+  }, [cloudUser, showToast]);
 
   // Apply Dark / Night Chanting class on <html>
   useEffect(() => {
@@ -340,6 +644,13 @@ export default function App() {
           setActiveSlokaId(loadedSlokas[0].id);
         }
         void refreshStorage(loadedAudio);
+        void loadAllAttachmentCounts()
+          .then((counts) => {
+            if (mounted) setAttachmentCountsBySloka(counts);
+          })
+          .catch(() => {
+            // non-fatal
+          });
         setLoading(false);
       })
       .catch((err) => {
@@ -501,11 +812,15 @@ export default function App() {
     }
 
     try {
+      stopVedicGuru();
+      stopLearnWords();
+      stopTextToAudio();
+      stopAttachments();
       await audioEngine.play();
     } catch {
       showToast('Playback could not start. Tap Play again.', 'error');
     }
-  }, [isPlaying, showToast]);
+  }, [isPlaying, showToast, stopVedicGuru, stopLearnWords, stopTextToAudio]);
 
   const handleSelectSloka = useCallback(
     async (slokaId: string, autoPlay: boolean) => {
@@ -528,6 +843,10 @@ export default function App() {
         if (rec) {
           audioEngine.loadBlob(rec.id, rec.blob);
           try {
+            stopVedicGuru();
+            stopLearnWords();
+            stopTextToAudio();
+            stopAttachments();
             await audioEngine.play();
           } catch {
             showToast('Tap Play to start audio.', 'info');
@@ -535,7 +854,7 @@ export default function App() {
         }
       }
     },
-    [slokas, activeSlokaId, handleTogglePlay, showToast]
+    [slokas, activeSlokaId, handleTogglePlay, showToast, stopVedicGuru, stopLearnWords, stopTextToAudio]
   );
 
   const handlePlayCategorySequence = useCallback(async () => {
@@ -551,6 +870,10 @@ export default function App() {
       if (rec) {
         audioEngine.loadBlob(rec.id, rec.blob);
         try {
+          stopVedicGuru();
+          stopLearnWords();
+          stopTextToAudio();
+          stopAttachments();
           await audioEngine.play();
           const label = selectedCategoryRef.current;
           showToast(
@@ -562,7 +885,7 @@ export default function App() {
         }
       }
     }
-  }, [showToast]);
+  }, [showToast, stopVedicGuru, stopLearnWords, stopTextToAudio]);
 
   const handleStepTrack = useCallback(
     async (direction: 1 | -1, stopAtEnd = false) => {
@@ -601,6 +924,10 @@ export default function App() {
         if (rec) {
           audioEngine.loadBlob(rec.id, rec.blob);
           try {
+            stopVedicGuru();
+            stopLearnWords();
+            stopTextToAudio();
+            stopAttachments();
             await audioEngine.play();
           } catch {
             // ignore autoplay block
@@ -608,7 +935,7 @@ export default function App() {
         }
       }
     },
-    [showToast]
+    [showToast, stopVedicGuru, stopLearnWords, stopTextToAudio]
   );
 
   // HTMLAudioElement event listeners
@@ -669,7 +996,9 @@ export default function App() {
             s.id === current.id ? { ...s, playCount: nextPlays, lastPositionSec: 0 } : s
           )
         );
-        void updateSlokaRecord(current.id, { playCount: nextPlays, lastPositionSec: 0 });
+        void updateSlokaRecord(current.id, { playCount: nextPlays, lastPositionSec: 0 }).then(
+          ({ sloka }) => pushSlokaOnline(sloka)
+        );
       }
 
       const st = settingsRef.current;
@@ -747,7 +1076,7 @@ export default function App() {
       el.removeEventListener('timeupdate', onTimeUpdate);
       el.removeEventListener('ended', onEnded);
     };
-  }, [handleStepTrack, showToast]);
+  }, [handleStepTrack, showToast, pushSlokaOnline]);
 
   // Sleep timer countdown
   useEffect(() => {
@@ -984,6 +1313,7 @@ export default function App() {
       setAudioFiles(nextAudio);
       setActiveSlokaId(addedSlokas[0].id);
       void refreshStorage(nextAudio);
+      pushBatchSlokasOnline(addedSlokas);
 
       const baseMsg =
         addedSlokas.length === 1
@@ -1041,6 +1371,7 @@ export default function App() {
       setSlokas((prev) => [...prev, enrichedSloka]);
       setAudioFiles(nextAudio);
       void refreshStorage(nextAudio);
+      pushSlokaOnline(enrichedSloka);
       showToast(`Saved "${enrichedSloka.title}" — original audio untouched`, 'success');
       return { slokaId: enrichedSloka.id, title: enrichedSloka.title };
     } catch (err) {
@@ -1124,6 +1455,7 @@ export default function App() {
     if (audio) {
       setAudioFiles((prev) => prev.map((a) => (a.id === audio.id ? audio : a)));
     }
+    pushSlokaOnline(sloka);
     showToast(`Title updated to "${sloka.title}"`, 'success');
   };
 
@@ -1147,11 +1479,21 @@ export default function App() {
 
     setSlokas(remainingSlokas);
     setAudioFiles(remainingAudios);
+    setAttachmentCountsBySloka((prev) => {
+      if (!(target.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[target.id];
+      return next;
+    });
+    if (attachmentTarget?.slokaId === target.id) {
+      setAttachmentTarget(null);
+    }
     if (activeSlokaId === target.id) {
       setActiveSlokaId(remainingSlokas[0]?.id ?? null);
       setNowPlayingOpen(false);
     }
     void refreshStorage(remainingAudios);
+    removeSlokaOnline(target.id);
     showToast(
       deletedAudioId
         ? `Deleted "${target.title}" (freed ${formatFileSize(freedBytes)})`
@@ -1177,6 +1519,19 @@ export default function App() {
     } else {
       await persistQueueOrder(result.queueOrderedIds);
     }
+    const prevById = new Map(slokas.map((s) => [s.id, s]));
+    const now = Date.now();
+    const changedSlokas = result.nextSlokas
+      .filter((s) => {
+        const prev = prevById.get(s.id);
+        return !prev || prev.queueOrder !== s.queueOrder || prev.categoryOrder !== s.categoryOrder;
+      })
+      .map((s) => ({ ...s, updatedAt: now }));
+    if (changedSlokas.length > 0) {
+      const changedMap = new Map(changedSlokas.map((s) => [s.id, s]));
+      setSlokas((prev) => prev.map((s) => changedMap.get(s.id) ?? s));
+      pushBatchSlokasOnline(changedSlokas);
+    }
   };
 
   const handleMoveSlokaToCategory = async (
@@ -1187,6 +1542,7 @@ export default function App() {
     if (!patch) return;
     const { sloka } = await updateSlokaRecord(slokaId, patch);
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    pushSlokaOnline(sloka);
     showToast(`Moved "${sloka.title}" to ${targetCategory}`, 'success');
   };
 
@@ -1195,8 +1551,14 @@ export default function App() {
     const el = audioEngine.element;
     if (current && Number.isFinite(el.duration) && el.duration > 45 && el.currentTime > 3) {
       lastSavedPosRef.current = el.currentTime;
-      void updateSlokaRecord(current.id, { lastPositionSec: el.currentTime });
+      void updateSlokaRecord(current.id, { lastPositionSec: el.currentTime }).then(
+        ({ sloka }) => pushSlokaOnline(sloka)
+      );
     }
+    stopVedicGuru();
+    stopLearnWords();
+    stopTextToAudio();
+    stopAttachments();
     audioEngine.stopImmediately();
     releaseWakeLock();
     setIsPlaying(false);
@@ -1231,6 +1593,7 @@ export default function App() {
     if (!target) return;
     const { sloka } = await updateSlokaRecord(slokaId, { favorite: !target.favorite });
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    pushSlokaOnline(sloka);
   };
 
   const handleAddCustomCategory = (cat: string): boolean => {
@@ -1289,6 +1652,13 @@ export default function App() {
         })
       );
       await batchMoveSlokasToCategory(plan.slokaUpdates);
+      const movedSlokas = slokas
+        .filter((s) => patchMap.has(s.id))
+        .map((s) => {
+          const patch = patchMap.get(s.id)!;
+          return { ...s, category: patch.category, categoryOrder: patch.categoryOrder, updatedAt: Date.now() };
+        });
+      pushBatchSlokasOnline(movedSlokas);
     }
 
     setCustomCategories(plan.nextCustomCategories);
@@ -1345,6 +1715,7 @@ export default function App() {
       driveSyncedAt: driveInfo.driveSyncedAt,
     });
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    pushSlokaOnline(sloka);
   };
 
   const handleOffloadLocalAudio = async (
@@ -1370,6 +1741,7 @@ export default function App() {
       driveInfo
     );
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    pushSlokaOnline(sloka);
     if (deletedAudioId) {
       const remaining = audioFiles.filter((a) => a.id !== deletedAudioId);
       setAudioFiles(remaining);
@@ -1391,6 +1763,7 @@ export default function App() {
   ) => {
     const { sloka, audio } = await restoreAudioBlobForSloka(slokaId, blob, meta);
     setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+    pushSlokaOnline(sloka);
     setAudioFiles((prev) => {
       const next = [...prev.filter((a) => a.id !== audio.id), audio];
       void refreshStorage(next);
@@ -1404,6 +1777,7 @@ export default function App() {
   ) => {
     const { sloka, audio } = await importNewSlokaFromDrive(blob, meta);
     setSlokas((prev) => [...prev, sloka]);
+    pushSlokaOnline(sloka);
     setAudioFiles((prev) => {
       const next = [...prev, audio];
       void refreshStorage(next);
@@ -1559,6 +1933,8 @@ export default function App() {
         storageInfo={storageInfo}
         darkMode={darkMode}
         hasActiveWallpaper={Boolean(activeWallpaper)}
+        cloudSyncState={cloudSyncState}
+        onCloudAction={() => void handleCloudAction()}
         onToggleDarkMode={() => setDarkMode((p) => !p)}
         onOpenWallpapers={() => setWallpaperOpen(true)}
         onOpenUpload={() => handleOpenUploadForCategory()}
@@ -1568,7 +1944,7 @@ export default function App() {
         }}
       />
 
-      {/* Primary 2-Tab Workspace Navigation */}
+      {/* Primary Workspace Navigation */}
       <nav
         aria-label="Workspace sections"
         className="border-b border-line bg-surface"
@@ -1578,6 +1954,8 @@ export default function App() {
             [
               { id: 'library', label: 'Library', Icon: Library },
               { id: 'learn', label: 'Learn & Lyrics', Icon: BookOpen },
+              { id: 'vedic', label: 'Vedic Guru', Icon: Mic },
+              { id: 'text-to-audio', label: 'Text to Audio', Icon: FileAudio },
             ] as Array<{ id: AppTab; label: string; Icon: typeof Library }>
           ).map(({ id, label, Icon }) => {
             const active = activeTab === id;
@@ -1686,8 +2064,12 @@ export default function App() {
               setSearchQuery('');
               setSelectedCategory('All');
             }}
+            attachmentCountsBySloka={attachmentCountsBySloka}
+            onOpenAttachments={(sloka, tab) =>
+              setAttachmentTarget({ slokaId: sloka.id, tab })
+            }
           />
-        ) : (
+        ) : activeTab === 'learn' ? (
           <LearnLyricsView
             sloka={activeSloka}
             audio={activeAudio}
@@ -1736,19 +2118,23 @@ export default function App() {
             onChangeLearningStatus={async (id, learningStatus) => {
               const { sloka } = await updateSlokaRecord(id, { learningStatus });
               setSlokas((prev) => prev.map((s) => (s.id === id ? sloka : s)));
+              pushSlokaOnline(sloka);
             }}
             onAddBookmark={async (id, label, timeSec) => {
               const updated = await addBookmarkToSloka(id, label, timeSec);
               setSlokas((prev) => prev.map((s) => (s.id === id ? updated : s)));
+              pushSlokaOnline(updated);
               showToast(`Bookmarked at ${formatTime(timeSec)}`, 'success');
             }}
             onRemoveBookmark={async (id, bmId) => {
               const updated = await removeBookmarkFromSloka(id, bmId);
               setSlokas((prev) => prev.map((s) => (s.id === id ? updated : s)));
+              pushSlokaOnline(updated);
             }}
             onSaveNotes={async (id, notes) => {
               const { sloka } = await updateSlokaRecord(id, { notes });
               setSlokas((prev) => prev.map((s) => (s.id === id ? sloka : s)));
+              pushSlokaOnline(sloka);
               showToast('Notes saved', 'success');
             }}
             onSaveTrimmedLoopCopy={handleSaveTrimmedLoopCopy}
@@ -1762,8 +2148,92 @@ export default function App() {
             onOpenAudioActions={(target) => setAudioActionsTarget(target)}
             onOpenUpload={() => setUploadOpen(true)}
             onToast={showToast}
+            stopSignal={learnStopSignal}
+            onBeforePlayWord={() => {
+              audioEngine.pause();
+              setIsPlaying(false);
+              stopVedicGuru();
+              stopTextToAudio();
+              stopAttachments();
+            }}
+            onSaveUploadedLyrics={async (id, script, text) => {
+              const patch =
+                script === 'telugu'
+                  ? { telugu: text }
+                  : script === 'sanskrit'
+                  ? { sanskrit: text }
+                  : { transliteration: text };
+              const { sloka } = await updateSlokaRecord(id, patch);
+              setSlokas((prev) => prev.map((s) => (s.id === id ? sloka : s)));
+              pushSlokaOnline(sloka);
+              showToast('Saved uploaded sloka text to this track', 'success');
+            }}
+            attachmentCounts={activeSloka ? attachmentCountsBySloka[activeSloka.id] : undefined}
+            onOpenAttachments={(sloka, tab) =>
+              setAttachmentTarget({ slokaId: sloka.id, tab })
+            }
           />
-        )}
+        ) : activeTab === 'vedic' ? (
+          <VedicGuruView
+            activeSloka={activeSloka}
+            stopSignal={vedicStopSignal}
+            onBeforePlay={() => {
+              audioEngine.pause();
+              setIsPlaying(false);
+              stopLearnWords();
+              stopTextToAudio();
+              stopAttachments();
+            }}
+            onToast={showToast}
+          />
+        ) : activeTab === 'text-to-audio' ? (
+          <TextToAudioView
+            availableCategories={availableCategories}
+            stopSignal={textToAudioStopSignal}
+            onBeforePlay={() => {
+              audioEngine.pause();
+              setIsPlaying(false);
+              stopVedicGuru();
+              stopLearnWords();
+              stopAttachments();
+            }}
+            onSaveToLibrary={async ({ file, title, category, text, language }) => {
+              try {
+                const nextBaseOrder =
+                  slokas.reduce((max, s) => Math.max(max, s.queueOrder), -1) + 1;
+                const categoryOrder = getNextCategoryOrder(slokas, category);
+                const created = await createSlokaWithAudio({
+                  file,
+                  title,
+                  category,
+                  queueOrder: nextBaseOrder,
+                  categoryOrder,
+                });
+                const lyricPatch =
+                  language === 'te-IN'
+                    ? { telugu: text, source: 'Converted from Text to Audio' }
+                    : language === 'hi-IN'
+                    ? { sanskrit: text, source: 'Converted from Text to Audio' }
+                    : { transliteration: text, source: 'Converted from Text to Audio' };
+                const { sloka: enriched } = await updateSlokaRecord(created.sloka.id, lyricPatch);
+                const nextAudio = [...audioFiles, created.audio];
+                setSlokas((prev) => [...prev, enriched]);
+                setAudioFiles(nextAudio);
+                void refreshStorage(nextAudio);
+                pushSlokaOnline(enriched);
+                showToast(`Saved "${enriched.title}" to ${category}`, 'success');
+                return true;
+              } catch (err) {
+                showToast(
+                  err instanceof Error ? err.message : 'Could not save audio to Library.',
+                  'error'
+                );
+                return false;
+              }
+            }}
+            onToast={showToast}
+          />
+        ) : null}
       </main>
 
       <BottomMiniPlayer
@@ -1837,6 +2307,7 @@ export default function App() {
         onAddBookmark={async (id, label, timeSec) => {
           const updated = await addBookmarkToSloka(id, label, timeSec);
           setSlokas((prev) => prev.map((s) => (s.id === id ? updated : s)));
+          pushSlokaOnline(updated);
           showToast(`Bookmarked at ${formatTime(timeSec)}`, 'success');
         }}
         onOpenEdit={(sloka) => setEditingSloka(sloka)}
@@ -1990,6 +2461,35 @@ export default function App() {
         onClose={() => setAudioActionsTarget(null)}
         onToast={showToast}
       />
+
+      <SlokaAttachmentsModal
+        sloka={
+          attachmentTarget
+            ? slokas.find((s) => s.id === attachmentTarget.slokaId) ?? null
+            : null
+        }
+        initialTab={attachmentTarget?.tab ?? 'meaning'}
+        stopSignal={attachmentStopSignal}
+        onBeforePlayAudio={() => {
+          audioEngine.pause();
+          setIsPlaying(false);
+          stopVedicGuru();
+          stopLearnWords();
+          stopTextToAudio();
+        }}
+        onClose={() => setAttachmentTarget(null)}
+        onSaveMeaning={async (slokaId, meaning) => {
+          const { sloka } = await updateSlokaRecord(slokaId, { meaning });
+          setSlokas((prev) => prev.map((s) => (s.id === slokaId ? sloka : s)));
+          pushSlokaOnline(sloka);
+        }}
+        onCountsChange={(slokaId, counts) => {
+          setAttachmentCountsBySloka((prev) => ({ ...prev, [slokaId]: counts }));
+        }}
+        onToast={showToast}
+      />
+
+      <OfflineIndicator />
 
       {toast && (
         <div

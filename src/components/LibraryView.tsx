@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Check,
   Cloud,
   CloudDownload,
@@ -9,6 +10,7 @@ import {
   FolderDown,
   FolderInput,
   FolderMinus,
+  Image as ImageIcon,
   Music,
   Pause,
   Pencil,
@@ -24,6 +26,8 @@ import {
 import type {
   AudioFileSummary,
   LearningStatus,
+  SlokaAttachmentCounts,
+  SlokaAttachmentKind,
   SlokaCategory,
   SlokaEntry,
   SortOption,
@@ -70,6 +74,8 @@ interface LibraryViewProps {
   onQuickDropFiles: (files: FileList) => void;
   onPlayCategorySequence: () => void;
   onClearFilters: () => void;
+  attachmentCountsBySloka?: Record<string, SlokaAttachmentCounts>;
+  onOpenAttachments?: (sloka: SlokaEntry, tab: SlokaAttachmentKind) => void;
 }
 
 const STATUS_STYLE: Record<LearningStatus, string> = {
@@ -112,6 +118,8 @@ export function LibraryView({
   onQuickDropFiles,
   onPlayCategorySequence,
   onClearFilters,
+  attachmentCountsBySloka,
+  onOpenAttachments,
 }: LibraryViewProps) {
   const [draggingFile, setDraggingFile] = useState(false);
   const [dragRowIdx, setDragRowIdx] = useState<number | null>(null);
@@ -517,6 +525,10 @@ export function LibraryView({
               const isMoveOpen = movingSlokaId === sloka.id;
               const targetCategories = manageableCategories.filter((c) => c !== sloka.category);
               const rowCatTheme = getCategoryColorTheme(sloka.category);
+              const attCounts = attachmentCountsBySloka?.[sloka.id];
+              const meaningCount = (attCounts?.meaning ?? 0) + (sloka.meaning.trim() ? 1 : 0);
+              const imageCount = attCounts?.image ?? 0;
+              const extraAudioCount = attCounts?.audio ?? 0;
 
               return (
                 <li
@@ -776,6 +788,65 @@ export function LibraryView({
                       </button>
                     </div>
                   </div>
+
+                  {/* Per-Audio Companion Buttons: Meaning · Image · Audio */}
+                  {onOpenAttachments && (
+                    <div
+                      className="mt-2.5 flex flex-wrap items-center gap-1.5 sm:pl-[52px]"
+                      aria-label={`Add or view attachments for ${sloka.title}`}
+                    >
+                      <button
+                        type="button"
+                        data-testid="row-att-meaning-btn"
+                        onClick={() => onOpenAttachments(sloka, 'meaning')}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          meaningCount > 0
+                            ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                            : 'border-line bg-subtle/60 text-muted hover:border-[var(--accent-saffron)] hover:text-saffron'
+                        }`}
+                      >
+                        <BookOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>Meaning</span>
+                        {meaningCount > 0 && (
+                          <span className="font-mono-tabular opacity-85">({meaningCount})</span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="row-att-image-btn"
+                        onClick={() => onOpenAttachments(sloka, 'image')}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          imageCount > 0
+                            ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                            : 'border-line bg-subtle/60 text-muted hover:border-[var(--accent-saffron)] hover:text-saffron'
+                        }`}
+                      >
+                        <ImageIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>Image</span>
+                        {imageCount > 0 && (
+                          <span className="font-mono-tabular opacity-85">({imageCount})</span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="row-att-audio-btn"
+                        onClick={() => onOpenAttachments(sloka, 'audio')}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          extraAudioCount > 0
+                            ? 'border-[var(--accent-saffron)] bg-saffron-soft text-saffron'
+                            : 'border-line bg-subtle/60 text-muted hover:border-[var(--accent-saffron)] hover:text-saffron'
+                        }`}
+                      >
+                        <Music className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>Audio</span>
+                        {extraAudioCount > 0 && (
+                          <span className="font-mono-tabular opacity-85">({extraAudioCount})</span>
+                        )}
+                      </button>
+                    </div>
+                  )}
 
                   {/* Inline Move-to-Category Drawer */}
                   {isMoveOpen && (

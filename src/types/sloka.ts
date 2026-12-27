@@ -15,7 +15,7 @@ export type LearningStatus = 'New' | 'Practicing' | 'Memorized';
 
 export type LoopMode = 'off' | 'all' | 'one';
 
-export type AppTab = 'library' | 'learn';
+export type AppTab = 'library' | 'learn' | 'vedic' | 'text-to-audio';
 
 export type SortOption = 'sequence' | 'recent' | 'title-asc' | 'played-desc' | 'duration-desc';
 
@@ -194,3 +194,38 @@ export interface ToastNotice {
   message: string;
   tone: 'info' | 'success' | 'error' | 'warning';
 }
+
+export type SlokaAttachmentKind = 'meaning' | 'image' | 'audio';
+
+export interface SlokaAttachmentRecord {
+  id: string;
+  slokaId: string;
+  kind: SlokaAttachmentKind;
+  label: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  blob?: Blob;
+  textContent?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SlokaAttachmentSummary {
+  id: string;
+  slokaId: string;
+  kind: SlokaAttachmentKind;
+  label: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  hasText: boolean;
+  createdAt: number;
+}
+
+export interface SlokaAttachmentCounts {
+  meaning: number;
+  image: number;
+  audio: number;
+}
+
